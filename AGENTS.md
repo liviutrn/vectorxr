@@ -1,14 +1,18 @@
-# VectorXR development
+# VectorXR Fork — Working Rules
 
-## Internal artifacts
+Clean fork of `DienerTech/vectorxr` (based on `v0.20.2`) focused on Frame Generation GPU/OFA cost, VRAM footprint, and stereo smoothness when paired with UEVR DuoView (PSVR2 / STALKER 2 / RTX 5070).
 
-- Keep all R&D artifacts, research, planning, internal code reviews, and validation/launch working notes in the ignored `notes/` directory. Do not commit or publish them under `docs/` or elsewhere in the Git tree.
-- Reserve tracked `docs/` for public product and contributor documentation. Public release notes belong in `release/notes/`.
+## Workflow rules (all coding agents)
+- First read `STATUS.md` and say `STATUS read: <its Updated date>`.
+- One feature = one Draft PR = one builder. Keep working on this feature's existing Draft PR; if you cannot push to its branch, say so instead of opening a new PR.
+- `Save` = commit, push, and update the PR description (`Done` / `Next` / `How to test`).
+- Update `STATUS.md` (max 20 lines: repo-wide state + active PR links only) as the last step before merging or when active PRs change.
+- Ask before merging, force-pushing, deleting branches/files, or changing CI/secrets. Keep paid GitHub Actions spend at $0 and trigger Windows builds only on PRs/manual dispatch.
+- The owner is not a programmer and tests on a Windows VR PC using GitHub Actions zips: end every task with exact test steps in plain English.
 
-## Build and install for testing
-
-- Always build and install/register the latest **Release** layer DLL when working on VectorXR, before handing changes back for testing. A Debug-only build is insufficient: headset testing must run the latest changes.
-- Use `scripts/Build-And-Install-Layer.ps1 -Configuration Release` for the build and installation workflow, and run the relevant checks.
-- Verify that the enabled OpenXR manifest resolves to the newly built Release DLL. If it already points to the workspace Release output, rebuilding that DLL updates the active installation; verify the registration instead of unnecessarily reinstalling it.
-- Remind the user to relaunch the VR application to load the rebuilt DLL. If building or installing is blocked, report that explicitly; do not imply the changes are ready for headset testing.
-- Sign a local build (`scripts/Build-And-Install-Layer.ps1 -Configuration Release -Sign`, or `scripts/Sign-LocalLayer.ps1`) only when the user asks for it, to test in a game with anti-cheat. It signs as DienerTech LLC, and a signed build cannot be recalled.
+## Fork engineering rules
+- **Branching:** Keep `master` untouched as a clean mirror of `upstream/master`. Default fork branch is `fork-main`; do feature work on `experiment/vectorxr-<topic>-<YYYYMMDD>` branches.
+- **Builds & signing:** Build unsigned Release layer zips via GitHub Actions (`fork-layer-build.yml`). Never invoke upstream DienerTech Azure signing scripts or `-Sign`.
+- **Evidence & gates:** State evidence level (`compiled` / `CI WARP` / `local RTX bench` / `headset` / `hypothesis`) and full build ID (`<workflow> #<run_number> (<commit 8>)` + run ID). Pre-register absolute + relative GO/NO-GO gates before experiments; No-Go is a valid outcome.
+- **Safe rollback:** Never overwrite stock `C:\Program Files\VectorXR\vectorxr-layer\XR_APILAYER_DIENERTECH_VECTORXR.dll`. Register test builds in their own folder via `scripts/Install-Layer.ps1 -ManifestPath ...` with clean rollback to stock `v0.20.2`.
+- **Repo hygiene:** Keep R&D working notes out of tracked `docs/` (use ignored `notes/` locally); never delete branches, tags, or releases without explicit approval.
