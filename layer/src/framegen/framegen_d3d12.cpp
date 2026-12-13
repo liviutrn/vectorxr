@@ -36,6 +36,7 @@
 // Quad views: the flow merge (FG_PASS_FLOW_MERGE), a compute shader of its
 // own beside the FrameGenPass ones (kFrameGenFlowMergeDxbc).
 #include "framegen_flow_merge.h"
+#include "framegen_luma_atlas.h"
 
 namespace depthxr {
 namespace {
@@ -415,6 +416,7 @@ enum class RecordUntil { kEnd, kHardware, kVerdicts };
 // One view's recording: a plan recorded up to `next`, resumable after the
 // optical flow hardware and after every view's verdict on the game's vectors.
 struct ViewRecording {
+    bool inline_cover{false};
     const FrameGenViewSubmission* submission{nullptr};
     ViewResources* view{nullptr};
     FrameGenViewRequest request; // as planned (the history state's effective request)
@@ -521,6 +523,7 @@ struct AnalyzedView {
     std::uint32_t previous_generation{0};
     FrameGenViewRequest request; // as planned (its shift per unit forward in time)
     bool cover{false};           // kFilteredCover was written
+    bool inline_cover{false};    // cover flow computed inline in Synthesize (no kFilteredCover)
 };
 
 struct AnalyzedFrame {
@@ -971,6 +974,30 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (FAILED(device_->CreateComputePipelineState(&merge, IID_PPV_ARGS(&flow_merge_pipeline_)))) {
             flow_merge_pipeline_.Reset();
         }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC luma_atlas{};
+        D3D12_DESCRIPTOR_RANGE atlas_ranges[2]{};
+        atlas_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kShaderResources, 0, 0, 0};
+        atlas_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 0};
+        D3D12_ROOT_PARAMETER atlas_params[4]{};
+        atlas_params[0] = parameters[0];
+        for (int i = 0; i < 2; ++i) {
+            atlas_params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            atlas_params[1 + i].DescriptorTable = {1, &atlas_ranges[i]};
+            atlas_params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
+        atlas_params[kFillParameter] = parameters[kFillParameter];
+        D3D12_ROOT_SIGNATURE_DESC atlas_root{4, atlas_params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> atlas_serialized, atlas_diag;
+        if (SUCCEEDED(D3D12SerializeRootSignature(&atlas_root, D3D_ROOT_SIGNATURE_VERSION_1, &atlas_serialized, &atlas_diag)) &&
+            SUCCEEDED(device_->CreateRootSignature(0, atlas_serialized->GetBufferPointer(), atlas_serialized->GetBufferSize(),
+                                                   IID_PPV_ARGS(&luma_atlas_root_signature_)))) {
+            luma_atlas.pRootSignature = luma_atlas_root_signature_.Get();
+            luma_atlas.CS = {kFrameGenLumaAtlasDxbc, sizeof(kFrameGenLumaAtlasDxbc)};
+            if (FAILED(device_->CreateComputePipelineState(&luma_atlas, IID_PPV_ARGS(&luma_atlas_pipeline_)))) {
+                luma_atlas_pipeline_.Reset();
+                luma_atlas_root_signature_.Reset();
+            }
+        }
         supports_composition_ = just_in_time_ && rtv_heap_ && flow_merge_pipeline_ &&
                                 ComposePipeline(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) != nullptr;
         return true;
@@ -1122,6 +1149,150 @@ class D3D12FrameGen final : public FrameGenGpu {
             MatchRaw(view, watch);
         }
         return true;
+    }
+
+    std::size_t CaptureBatch(const std::vector<FrameGenCaptureItem>& items, FrameGenFlowQuality quality,
+                             std::string& error, std::vector<bool>* captured) override {
+        if (captured) captured->assign(items.size(), false);
+        error.clear();
+        if (items.size() < 2) {
+            return FrameGenGpu::CaptureBatch(items, quality, error, captured);
+        }
+        HRESULT hr = DeviceRemovedReason();
+        if (FAILED(hr)) {
+            error = Failure("D3D12 device", hr);
+            return 0;
+        }
+        static_cast<void>(quality);
+        std::vector<std::size_t> eligible;
+        eligible.reserve(items.size());
+        ID3D12Resource* shared_source = nullptr;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const FrameGenCaptureItem& item = items[i];
+            const auto it = images_.find(item.source.swapchain);
+            if (it == images_.end() || item.source.image_index >= it->second.size()) {
+                continue;
+            }
+            if (views_.size() <= item.view) {
+                views_.resize(item.view + 1);
+            }
+            ViewResources& view = views_[item.view];
+            ID3D12Resource* resource = it->second[item.source.image_index];
+            if (!view.set_up || !view.history_state.MatchesImages(item.request.extent, resource->GetDesc().Format, item.request.output)) {
+                continue;
+            }
+            if (!shared_source) {
+                shared_source = resource;
+            } else if (resource != shared_source) {
+                return FrameGenGpu::CaptureBatch(items, quality, error, captured);
+            }
+            for (const std::size_t prev : eligible) {
+                if (items[prev].view == item.view) {
+                    return FrameGenGpu::CaptureBatch(items, quality, error, captured);
+                }
+            }
+            eligible.push_back(i);
+        }
+        if (eligible.size() < 2) {
+            return FrameGenGpu::CaptureBatch(items, quality, error, captured);
+        }
+        // Raw pack on the game's queue is per-view; fall back when active.
+        if (!separate_ && hardware_active_ && !hardware_failed_) {
+            return FrameGenGpu::CaptureBatch(items, quality, error, captured);
+        }
+        const std::size_t slot_index = static_cast<std::size_t>(capture_count_ % capture_slots_.size());
+        CaptureSlot& slot = capture_slots_[slot_index];
+        if (!WaitFence(slot.fence_value, 100, CaptureFence())) {
+            error = "D3D12 Frame Generation capture work did not finish in time";
+            return 0;
+        }
+        KeepCaptureEnd(slot, slot_index);
+        hr = slot.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = capture_commands_->Reset(slot.allocator.Get(), nullptr);
+        if (FAILED(hr)) {
+            error = Failure("D3D12 Frame Generation capture reset", hr);
+            return 0;
+        }
+        StampCapture(slot_index, false);
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        Transition(barriers, shared_source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (const std::size_t i : eligible) {
+            ViewResources& view = views_[items[i].view];
+            ++view.slot_generation[view.history_state.Newest()];
+            Require(barriers, view.history[view.history_state.Newest()], D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        capture_commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        barriers.clear();
+        for (const std::size_t i : eligible) {
+            const FrameGenCaptureItem& item = items[i];
+            ViewResources& view = views_[item.view];
+            Texture& history = view.history[view.history_state.Newest()];
+            const D3D12_RESOURCE_DESC source_desc = shared_source->GetDesc();
+            D3D12_TEXTURE_COPY_LOCATION destination{history.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            destination.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION source_loc{shared_source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            source_loc.SubresourceIndex = item.source.array_index * source_desc.MipLevels;
+            const D3D12_BOX box{static_cast<UINT>(item.source.rect.offset.x), static_cast<UINT>(item.source.rect.offset.y), 0,
+                                static_cast<UINT>(item.source.rect.offset.x + item.source.rect.extent.width),
+                                static_cast<UINT>(item.source.rect.offset.y + item.source.rect.extent.height), 1};
+            capture_commands_->CopyTextureRegion(&destination, 0, 0, 0, &source_loc, &box);
+            Require(barriers, history, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        }
+        Transition(barriers, shared_source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        capture_commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        barriers.clear();
+        StampCapture(slot_index, true);
+        hr = capture_commands_->Close();
+        if (FAILED(hr)) {
+            error = Failure("D3D12 Frame Generation capture close", hr);
+            for (const std::size_t i : eligible) {
+                views_[items[i].view].history_state = {};
+            }
+            return 0;
+        }
+        UINT64 max_read_work = 0;
+        UINT64 max_read_present = 0;
+        for (const std::size_t i : eligible) {
+            const ViewResources& view = views_[items[i].view];
+            const std::uint8_t newest = view.history_state.Newest();
+            max_read_work = std::max(max_read_work, view.slot_read[newest]);
+            max_read_present = std::max(max_read_present, view.slot_read_present[newest]);
+        }
+        if (max_read_work && fence_->GetCompletedValue() < max_read_work) {
+            queue_->Wait(fence_.Get(), max_read_work);
+        }
+        if (present_fence_ && max_read_present && present_fence_->GetCompletedValue() < max_read_present) {
+            queue_->Wait(present_fence_.Get(), max_read_present);
+        }
+        ID3D12CommandList* lists[] = {capture_commands_.Get()};
+        queue_->ExecuteCommandLists(1, lists);
+        ++capture_submits_;
+        ID3D12Fence* const capture_fence = CaptureFence();
+        UINT64& value = separate_ ? capture_value_ : fence_value_;
+        hr = queue_->Signal(capture_fence, ++value);
+        slot.fence_value = value;
+        last_capture_value_ = value;
+        if (FAILED(hr)) {
+            error = Failure("D3D12 Frame Generation capture signal", hr);
+            signal_failed_ = true;
+            return 0;
+        }
+        slot.timed = capture_query_heap_ != nullptr;
+        ++capture_count_;
+        for (const std::size_t i : eligible) {
+            const FrameGenCaptureItem& item = items[i];
+            ViewResources& view = views_[item.view];
+            MarkUsed(view, capture_fence, value);
+            view.capture = {true, item.source.swapchain, item.source.image_index, item.source.array_index, item.source.rect};
+            if (view.engine_pair_next) {
+                view.engine_pair[EngineNewest(view)] = view.capture;
+                view.engine_pair_next = false;
+                view.engine_ready = true;
+            }
+            view.raw_captured = 0;
+            if (captured) (*captured)[i] = true;
+        }
+        return eligible.size();
     }
 
     // With optical flow hardware in use, records the captured frame's raw
@@ -2891,6 +3062,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
     std::uint64_t DrawsForTest() const override { return draws_; }
     std::uint64_t ShadingRatesForTest() const override { return shading_rates_; }
+    std::uint64_t CaptureSubmitsForTest() const override { return capture_submits_; }
 
     // A wide view's periphery is rendered far denser than a headset shows
     // it: angle per pixel shrinks with the square of the angle's tangent off
@@ -3032,8 +3204,10 @@ class D3D12FrameGen final : public FrameGenGpu {
         // the frames are drawn per pixel.
         std::string rate_error;
         const bool still = (first.constants.options[1] & kFrameGenFlagStill) != 0u;
+        const bool has_depth = (first.constants.options[1] & kFrameGenFlagDepth) != 0u;
         const bool coarse =
-            !still && coarse_shading_ && RecordShadingRate(view, submission, Resolve(view, first.inputs[3]), rate_error);
+            !still && coarse_shading_ &&
+            RecordShadingRate(view, submission, has_depth ? Resolve(view, first.inputs[3]) : nullptr, rate_error);
         if (descriptor_cursor_ + kDescriptorsPerDispatch > descriptor_end_) {
             error = "D3D12 Frame Generation descriptor budget exhausted";
             return false;
@@ -3338,9 +3512,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         // otherwise (one view, matching at release on the game's queue, or
         // the atlas refused) a session per view, its hints following that
         // view's motion.
-        atlas_in_use_ = effective_tuning.hardware_flow && atlas_enabled_ && !atlas_failed_ && separate_ && views.size() >= 2;
+        atlas_in_use_ = effective_tuning.hardware_flow && atlas_enabled_ && !atlas_failed_ && separate_ &&
+                        views.size() >= 2 && luma_atlas_pipeline_ && luma_atlas_root_signature_;
         for (std::size_t i = 0; i < views.size() && effective_tuning.hardware_flow; ++i) {
             effective_tuning.hardware_flow = EnsureHardware(views_[i], i, views[i], tuning, !atlas_in_use_);
+        }
+        if (!effective_tuning.hardware_flow) {
+            atlas_in_use_ = false;
         }
         if (atlas_in_use_ && effective_tuning.hardware_flow && !EnsureAtlas(views, tuning)) {
             atlas_in_use_ = false;
@@ -3630,6 +3808,7 @@ class D3D12FrameGen final : public FrameGenGpu {
                 analyzed.request.synthesize = recordings[i].plan.synthesize;
                 analyzed.cover = effective_tuning.cover && effective_tuning.mode == FrameGenSynthesisMode::kInterpolate &&
                                  recordings[i].plan.synthesize;
+                analyzed.inline_cover = recordings[i].inline_cover;
                 frame.views.push_back(analyzed);
             }
             analyzed_.push_back(std::move(frame));
@@ -3706,6 +3885,25 @@ class D3D12FrameGen final : public FrameGenGpu {
             recording.request = analyzed.request;
             recording.outputs = {output_it->second[outputs[i].image_index]};
             recording.plan = BuildFrameGenSynthesisPlan(analyzed.request, frame.tuning, mode, fraction, analyzed.cover);
+            if (mode == FrameGenSynthesisMode::kExtrapolate && analyzed.inline_cover) {
+                for (FrameGenDispatch& d : recording.plan.dispatches) {
+                    if (Generates(d)) {
+                        d.inputs[2] = {FrameGenTextureKind::kFilteredNewest, recording.plan.final_flow_level};
+                        if (analyzed.request.temporal) {
+                            d.inputs[3] = {FrameGenTextureKind::kFilteredPrevious, recording.plan.final_flow_level};
+                            d.constants.options[1] |= kFrameGenFlagCoverSteadiness;
+                            const float ratio = std::clamp(frame.tuning.interval_ratio, 0.25f, 4.0f);
+                            std::uint32_t bits = 0;
+                            std::memcpy(&bits, &ratio, sizeof(bits));
+                            const std::uint32_t sign = (bits >> 16) & 0x8000u;
+                            const int exp = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
+                            const std::uint32_t mant = (bits >> 13) & 0x3ffu;
+                            d.constants.options[3] =
+                                exp <= 0 ? sign : (exp >= 31 ? (sign | 0x7c00u) : (sign | (static_cast<std::uint32_t>(exp) << 10) | mant));
+                        }
+                    }
+                }
+            }
             // Stage 7 (FrameGenTuning::engine_map_reuse): the engine motion
             // map the view's map texture still holds for this real frame, built
             // for a time near this frame's (FrameGenEngineMapReusable), is read
@@ -4672,6 +4870,8 @@ class D3D12FrameGen final : public FrameGenGpu {
         for (auto& [key, pipeline] : draw_pipelines_) pipeline.Detach();
         for (auto& [format, pipeline] : compose_pipelines_) pipeline.Detach();
         flow_merge_pipeline_.Detach();
+        luma_atlas_pipeline_.Detach();
+        luma_atlas_root_signature_.Detach();
         heap_.Detach();
         rtv_heap_.Detach();
         clear_heap_.Detach();
@@ -4946,6 +5146,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         ID3D12CommandList* lists[] = {list};
         queue_->ExecuteCommandLists(1, lists);
+        ++capture_submits_;
         const HRESULT hr = separate_ ? queue_->Signal(capture_fence_.Get(), ++capture_value_)
                                      : queue_->Signal(fence_.Get(), ++fence_value_);
         value = separate_ ? capture_value_ : fence_value_;
@@ -5231,6 +5432,7 @@ class D3D12FrameGen final : public FrameGenGpu {
 
     // A texture copied into a readback buffer for a research dump.
     struct DumpCopy {
+        bool zero_depth{false};
         std::string name;
         ComPtr<ID3D12Resource> buffer;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -5282,14 +5484,21 @@ class D3D12FrameGen final : public FrameGenGpu {
         };
         for (std::size_t i = 0; i < views.size() && i < views_.size(); ++i) {
             ViewResources& view = views_[i];
-            // A dump always has a depth file (the replay reads one): a view whose
-            // game brought no depth gets its ring here, empty.
-            if (!view.depth[0].resource && !EnsureDepth(view, error)) {
+            if (!copy(view.history[view.history_state.Newest()], "view" + std::to_string(i) + "-color.raw")) {
                 return false;
             }
-            if (!copy(view.history[view.history_state.Newest()], "view" + std::to_string(i) + "-color.raw") ||
-                !copy(view.depth[view.history_state.Newest()], "view" + std::to_string(i) + "-depth.f32")) {
-                return false;
+            if (view.depth[0].resource) {
+                if (!copy(view.depth[view.history_state.Newest()], "view" + std::to_string(i) + "-depth.f32")) {
+                    return false;
+                }
+            } else {
+                const FrameGenExtent half = FrameGenPyramid(views[i].request.extent)[1];
+                DumpCopy entry;
+                entry.name = "view" + std::to_string(i) + "-depth.f32";
+                entry.rows = half.height;
+                entry.row_bytes = half.width * static_cast<UINT>(sizeof(float));
+                entry.zero_depth = true;
+                dump.push_back(std::move(entry));
             }
             if (i < recordings.size() && recordings[i].engine &&
                 !copy(view.engine_raw[EngineNewest(view)], "view" + std::to_string(i) + "-engine-raw." +
@@ -5310,6 +5519,16 @@ class D3D12FrameGen final : public FrameGenGpu {
         // so the game only waits for this Execute to finish on the GPU.
         StartWriter([entries = std::move(dump), directory = dump_directory_]() mutable {
             for (DumpCopy& entry : entries) {
+                if (entry.zero_depth) {
+                    std::ofstream out(directory + "\\" + entry.name, std::ios::binary);
+                    if (out) {
+                        const std::vector<char> zeros(entry.row_bytes, 0);
+                        for (UINT row = 0; row < entry.rows && out; ++row) {
+                            out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+                        }
+                    }
+                    continue;
+                }
                 void* mapped = nullptr;
                 if (FAILED(entry.buffer->Map(0, nullptr, &mapped))) {
                     continue;
@@ -5431,6 +5650,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         ID3D12CommandList* lists[] = {list};
         queue_->ExecuteCommandLists(1, lists);
+        ++capture_submits_;
         const HRESULT hr = separate_ ? queue_->Signal(capture_fence_.Get(), ++capture_value_)
                                      : queue_->Signal(fence_.Get(), ++fence_value_);
         value = separate_ ? capture_value_ : fence_value_;
@@ -5639,6 +5859,45 @@ class D3D12FrameGen final : public FrameGenGpu {
                                                 submission.request.output);
     }
 
+    bool EnsureShaderFlow(ViewResources& view, const FrameGenTuning& tuning, std::string& error) {
+        if (tuning.hardware_flow) {
+            return true;
+        }
+        const auto levels = FrameGenPyramid(view.history_state.Extent());
+        const std::uint8_t final_level = FrameGenFinalFlowLevel(tuning);
+        for (std::uint8_t level = 2; level <= kFrameGenPyramidLevels; ++level) {
+            if ((!view.luma_newest[level].resource &&
+                 !Create(view.luma_newest[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error)) ||
+                (!view.luma_previous[level].resource &&
+                 !Create(view.luma_previous[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error))) {
+                return false;
+            }
+            if (level >= final_level && !view.flow[level].resource &&
+                !Create(view.flow[level], levels[level], DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        true, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool EnsureCover(ViewResources& view, const FrameGenTuning& tuning, std::string& error) {
+        if (view.filtered_cover[0].resource) {
+            return true;
+        }
+        const auto levels = FrameGenPyramid(view.history_state.Extent());
+        const std::uint8_t final_level = FrameGenFinalFlowLevel(tuning);
+        const std::uint8_t ring = view.history_state.Ring();
+        for (std::uint8_t slot = 0; slot < ring; ++slot) {
+            if (!Create(view.filtered_cover[slot], levels[final_level], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
+                view.filtered_cover = {};
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool EnsureView(ViewResources& view, const FrameGenViewSubmission& submission, ID3D12Resource* source,
                     const FrameGenTuning& tuning, std::string& error) {
         // Uncaptured calls this before Execute's recording/error cleanup. A
@@ -5683,19 +5942,26 @@ class D3D12FrameGen final : public FrameGenGpu {
             const DXGI_FORMAT view_format = ViewFormat(source_desc.Format, submission.source.format);
             view.history = {};
             for (std::uint8_t slot = 0; slot < ring; ++slot) {
-                if (!Create(view.history[slot], extent, source_desc.Format, view_format, false, error)) return false;
+                if (!Create(view.history[slot], extent, source_desc.Format, view_format, false, error)) {
+                    view.history = {};
+                    return false;
+                }
             }
             // Square-root luma in [0, 1] and -1 where invalid: half floats keep
             // it to a two-thousandth, below what matching costs resolve.
-            for (std::uint8_t level = 1; level <= kFrameGenPyramidLevels; ++level) {
-                if (!Create(view.luma_newest[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error) ||
-                    !Create(view.luma_previous[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error)) {
-                    return false;
-                }
-                if (level >= 2 && !Create(view.flow[level], levels[level], DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                          DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
-                    return false;
-                }
+            // Allocate only level 1 luma and final_level flow upfront; shader
+            // pyramid levels (luma[2..5], flow[2..5]) are created lazily in
+            // EnsureShaderFlow when shader flow actually runs.
+            view.luma_newest = {};
+            view.luma_previous = {};
+            view.flow = {};
+            if (!Create(view.luma_newest[1], levels[1], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error) ||
+                !Create(view.luma_previous[1], levels[1], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error)) {
+                return false;
+            }
+            if (!Create(view.flow[final_level], levels[final_level], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
+                return false;
             }
             view.output = {}; // created when first needed (see EnsureOutput)
             view.compose_target = {}; // likewise (see EnsureComposeTarget)
@@ -5722,21 +5988,21 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         if (change != FrameGenHistoryState::kNone || !view.filtered[0].resource) {
             view.filtered = {};
-            view.filtered_cover = {}; // created when first needed (see EnsureCover)
+            view.filtered_cover = {}; // created lazily in EnsureCover when actually planned
             for (std::uint8_t slot = 0; slot < ring; ++slot) {
                 if (!Create(view.filtered[slot], levels[final_level], DXGI_FORMAT_R16G16B16A16_FLOAT,
                             DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
                     return false;
                 }
             }
-        }
-        if (tuning.analyze_only && tuning.cover && !view.filtered_cover[0].resource) {
-            for (std::uint8_t slot = 0; slot < ring; ++slot) {
-                if (!Create(view.filtered_cover[slot], levels[final_level], DXGI_FORMAT_R16G16B16A16_FLOAT,
-                            DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
-                    return false;
-                }
+            if (!view.flow[final_level].resource &&
+                !Create(view.flow[final_level], levels[final_level], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
+                return false;
             }
+        }
+        if (!EnsureShaderFlow(view, tuning, error)) {
+            return false;
         }
         // Engine motion vectors (stage 2): the raw fields the game's vectors
         // are resampled into at half resolution, made here only (CaptureMotion
@@ -6007,10 +6273,10 @@ class D3D12FrameGen final : public FrameGenGpu {
         const NV_OF_PERF_LEVEL perf = HardwarePerf(tuning);
         const bool sized = view.hardware_extent.width == input.width && view.hardware_extent.height == input.height;
         if (own_session ? view.hardware && sized && view.hardware_perf == perf
-                        : !view.hardware && view.hardware_newest.resource && sized) {
+                        : !view.hardware && !view.hardware_newest.resource && !view.hardware_flow.resource && sized) {
             return true;
         }
-        if ((view.hardware || view.hardware_newest.resource) && !WaitIdle()) {
+        if ((view.hardware || view.hardware_newest.resource || view.hardware_flow.resource) && !WaitIdle()) {
             return HardwareFailed("the GPU did not finish before the optical flow session was resized");
         }
         if (hardware_hung_) {
@@ -6020,12 +6286,6 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         RetireHardware(view);
         if (!own_session) {
-            std::string error;
-            if (!Create(view.hardware_newest, input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
-                !Create(view.hardware_previous, input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
-                !Create(view.hardware_flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true)) {
-                return HardwareFailed("its images could not be created (" + error + ")");
-            }
             view.hardware_extent = input;
             view.hardware_fresh = true;
             view.hardware_matched = view.raw_matched = false;
@@ -6285,8 +6545,8 @@ class D3D12FrameGen final : public FrameGenGpu {
         std::string error;
         const FrameGenExtent extent{width, height};
         const FrameGenExtent flow{(width + 3) / 4, (height + 3) / 4};
-        if (!Create(atlas_.newest, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, false, error, true) ||
-            !Create(atlas_.previous, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, false, error, true) ||
+        if (!Create(atlas_.newest, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
+            !Create(atlas_.previous, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
             !Create(atlas_.flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true)) {
             RetireAtlas(atlas_);
             return false;
@@ -6403,27 +6663,11 @@ class D3D12FrameGen final : public FrameGenGpu {
         auto waiting = [&](std::size_t index) {
             return recordings[index].waits_for_hardware && index < atlas_.cells.size();
         };
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (!waiting(index)) continue;
-            Require(barriers, recordings[index].view->hardware_newest, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Require(barriers, recordings[index].view->hardware_previous, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        }
-        Require(barriers, atlas_.newest, D3D12_RESOURCE_STATE_COPY_DEST);
-        Require(barriers, atlas_.previous, D3D12_RESOURCE_STATE_COPY_DEST);
-        Flush(barriers);
         bool temporal = !atlas_.fresh;
         for (std::size_t index = 0; index < recordings.size(); ++index) {
             if (!waiting(index)) continue;
             ViewResources& view = *recordings[index].view;
             temporal = temporal && recordings[index].temporal && !view.hardware_fresh;
-            const auto [x, y] = atlas_.cells[index];
-            for (const auto& [from, to] : {std::pair{&view.hardware_newest, &atlas_.newest},
-                                           std::pair{&view.hardware_previous, &atlas_.previous}}) {
-                D3D12_TEXTURE_COPY_LOCATION destination{to->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                D3D12_TEXTURE_COPY_LOCATION source{from->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                destination.SubresourceIndex = source.SubresourceIndex = 0;
-                commands_->CopyTextureRegion(&destination, x, y, 0, &source, nullptr);
-            }
         }
         // The hardware reads and writes its images in COMMON.
         Require(barriers, atlas_.newest, D3D12_RESOURCE_STATE_COMMON);
@@ -6498,25 +6742,6 @@ class D3D12FrameGen final : public FrameGenGpu {
             commands_->EndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 2);
             slot.hardware_timed = true;
         }
-        // Each view's vectors, out of its cell.
-        Require(barriers, atlas_.flow, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (waiting(index)) Require(barriers, recordings[index].view->hardware_flow, D3D12_RESOURCE_STATE_COPY_DEST);
-        }
-        Flush(barriers);
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (!waiting(index)) continue;
-            Texture& flow = recordings[index].view->hardware_flow;
-            const D3D12_RESOURCE_DESC desc = flow.resource->GetDesc();
-            const auto [x, y] = atlas_.cells[index];
-            const D3D12_BOX box{x / 4, y / 4, 0, x / 4 + static_cast<UINT>(desc.Width), y / 4 + desc.Height, 1};
-            D3D12_TEXTURE_COPY_LOCATION destination{flow.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-            D3D12_TEXTURE_COPY_LOCATION source{atlas_.flow.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-            destination.SubresourceIndex = source.SubresourceIndex = 0;
-            commands_->CopyTextureRegion(&destination, 0, 0, 0, &source, &box);
-        }
-        Require(barriers, atlas_.flow, D3D12_RESOURCE_STATE_COMMON);
-        Flush(barriers);
         return true;
     }
 #else
@@ -6650,6 +6875,11 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     Texture* Resolve(ViewResources& view, FrameGenTexture texture) {
+        Texture* resolved = ResolveSlot(view, texture);
+        return resolved && resolved->resource ? resolved : nullptr;
+    }
+
+    Texture* ResolveSlot(ViewResources& view, FrameGenTexture texture) {
         // Recording Synthesize: the analyzed frame's slots.
         const std::uint8_t newest =
             view.bound_newest >= 0 ? static_cast<std::uint8_t>(view.bound_newest) : view.history_state.Newest();
@@ -6669,7 +6899,9 @@ class D3D12FrameGen final : public FrameGenGpu {
         case FrameGenTextureKind::kDepthPrevious: return &view.depth[previous];
         case FrameGenTextureKind::kHardwareNewest: return &view.hardware_newest;
         case FrameGenTextureKind::kHardwarePrevious: return &view.hardware_previous;
-        case FrameGenTextureKind::kHardwareFlow: return view.raw_in_use ? &view.raw_flow : &view.hardware_flow;
+        case FrameGenTextureKind::kHardwareFlow:
+            return (atlas_in_use_ && !view.raw_in_use) ? &atlas_.flow
+                                                       : (view.raw_in_use ? &view.raw_flow : &view.hardware_flow);
         case FrameGenTextureKind::kTrustNewest: return &view.trust[newest];
         case FrameGenTextureKind::kTrustPrevious: return &view.trust[previous];
         case FrameGenTextureKind::kShiftKeys: return &view.shift_keys;
@@ -6861,8 +7093,19 @@ class D3D12FrameGen final : public FrameGenGpu {
         recording.view = &view;
         recording.temporal = effective.temporal;
         recording.request = effective;
+        if (!EnsureShaderFlow(view, tuning, error)) {
+            return false;
+        }
         recording.plan = BuildFrameGenViewPlan(effective, tuning);
         const FrameGenViewPlan& plan = recording.plan;
+        const bool needs_cover = std::any_of(plan.dispatches.begin(), plan.dispatches.end(), [](const FrameGenDispatch& d) {
+            return d.outputs[0].kind == FrameGenTextureKind::kFilteredCover;
+        });
+        const bool inline_cover = !effective.depth && !recording.assist && !tuning.composition;
+        if (needs_cover && !inline_cover && !EnsureCover(view, tuning, error)) {
+            return false;
+        }
+        recording.inline_cover = needs_cover && inline_cover;
         recording.evidence = effective.engine_motion && plan.synthesize;
         recording.assist = std::any_of(plan.dispatches.begin(), plan.dispatches.end(),
                                        [](const FrameGenDispatch& dispatch) { return dispatch.pass == FrameGenPass::kEngineTiles; });
@@ -6950,6 +7193,9 @@ class D3D12FrameGen final : public FrameGenGpu {
             if (dispatch.predicate != kFrameGenPredicateSkip) {
                 predication(false);
             }
+            if (recording.inline_cover && dispatch.outputs[0].kind == FrameGenTextureKind::kFilteredCover) {
+                continue;
+            }
             if (dispatch.pass == FrameGenPass::kShiftClear && clear_heap_) {
                 // The eye-shift keys to nothing reached and the map to no
                 // offset (FG_PASS_SHIFT_CLEAR's values), cleared in hardware.
@@ -7003,12 +7249,19 @@ class D3D12FrameGen final : public FrameGenGpu {
                 return false;
             }
             predication(dispatch.predicate == kFrameGenPredicateSkip && view.engine_predicate.resource);
-            if (descriptor_cursor_ + kDescriptorsPerDispatch > descriptor_end_) {
+            const std::size_t view_index = static_cast<std::size_t>(&view - views_.data());
+            const bool fuse_luma_atlas =
+                dispatch.pass == FrameGenPass::kLuma && atlas_in_use_ && luma_atlas_pipeline_ &&
+                luma_atlas_root_signature_ && !recording.request.hardware_raw && view_index < atlas_.cells.size() &&
+                recording.next < recording.plan.dispatches.size() &&
+                recording.plan.dispatches[recording.next].pass == FrameGenPass::kFlowPack;
+            const UINT dispatch_descriptors = fuse_luma_atlas ? kDescriptorsPerDispatch + 2 : kDescriptorsPerDispatch;
+            if (descriptor_cursor_ + dispatch_descriptors > descriptor_end_) {
                 error = "D3D12 Frame Generation descriptor budget exhausted";
                 return false;
             }
             const UINT base = descriptor_cursor_;
-            descriptor_cursor_ += kDescriptorsPerDispatch;
+            descriptor_cursor_ += dispatch_descriptors;
             for (UINT i = 0; i < kShaderResources; ++i) {
                 Texture* texture = Resolve(view, dispatch.inputs[i]);
                 ShaderResource(texture, base, i);
@@ -7019,13 +7272,34 @@ class D3D12FrameGen final : public FrameGenGpu {
                 UnorderedAccess(texture, base + kFirstUav + i);
                 if (texture) Require(barriers, *texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
+            FrameGenConstants constants = dispatch.constants;
+            if (fuse_luma_atlas) {
+                UnorderedAccess(&atlas_.newest, base + kFirstUav + 2);
+                UnorderedAccess(&atlas_.previous, base + kFirstUav + 3);
+                Require(barriers, atlas_.newest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Require(barriers, atlas_.previous, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                constants.size[2] = atlas_.cells[view_index][0];
+                constants.size[3] = atlas_.cells[view_index][1];
+                ++recording.next; // skip kFlowPack: fused into kLuma
+            } else if (dispatch.pass == FrameGenPass::kFlowUnpack && atlas_in_use_ && !view.raw_in_use &&
+                       view_index < atlas_.cells.size()) {
+                constants.size[2] = atlas_.cells[view_index][0] / 4;
+                constants.size[3] = atlas_.cells[view_index][1] / 4;
+            }
             Flush(barriers);
-            commands_->SetPipelineState(pipelines_[static_cast<std::size_t>(dispatch.pass)].Get());
-            commands_->SetComputeRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &dispatch.constants, 0);
+            if (fuse_luma_atlas) {
+                commands_->SetComputeRootSignature(luma_atlas_root_signature_.Get());
+            }
+            commands_->SetPipelineState(fuse_luma_atlas ? luma_atlas_pipeline_.Get()
+                                                        : pipelines_[static_cast<std::size_t>(dispatch.pass)].Get());
+            commands_->SetComputeRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &constants, 0);
             commands_->SetComputeRootDescriptorTable(1, Gpu(base));
             commands_->SetComputeRootDescriptorTable(2, Gpu(base + kFirstUav));
             commands_->Dispatch((dispatch.width + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize,
                                 (dispatch.height + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize, 1);
+            if (fuse_luma_atlas) {
+                commands_->SetComputeRootSignature(root_signature_.Get());
+            }
             Stamp(static_cast<int>(dispatch.pass));
             if (dispatch.predicate == kFrameGenPredicateSet && view.engine_predicate.resource) {
                 // The frame's verdict for both eyes into the predicate, which
@@ -7242,6 +7516,8 @@ class D3D12FrameGen final : public FrameGenGpu {
     // frames of a periphery skip variable-rate shading (coarse_shading_ off).
     std::unordered_map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> compose_pipelines_;
     ComPtr<ID3D12PipelineState> flow_merge_pipeline_;
+    ComPtr<ID3D12PipelineState> luma_atlas_pipeline_;
+    ComPtr<ID3D12RootSignature> luma_atlas_root_signature_;
     bool supports_composition_{false};
     bool coarse_shading_{true};
     bool profiling_{false};
@@ -7250,6 +7526,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     std::vector<int> profile_labels_; // category of the work before each stamp after the first
     std::vector<double> profile_ms_;
     UINT64 capture_count_{0};
+    std::uint64_t capture_submits_{0};
     bool stalled_{false}; // torn down with work outstanding (LeakAll)
     ComPtr<ID3D12Fence> fence_;
     UINT64 fence_value_{0};

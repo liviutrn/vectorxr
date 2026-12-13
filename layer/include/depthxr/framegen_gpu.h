@@ -39,6 +39,13 @@ struct FrameGenViewSubmission {
     FrameGenViewRequest request;
 };
 
+// One color view captured when its swapchain releases (FrameGenGpu::CaptureBatch).
+struct FrameGenCaptureItem {
+    std::size_t view{0};
+    FrameGenImage source;
+    FrameGenViewRequest request;
+};
+
 struct FrameGenExecuteResult {
     std::vector<bool> synthesized; // per view; false = the newest frame was written unchanged
     std::vector<bool> depth;       // per view; the newest frame's depth was used
@@ -216,6 +223,26 @@ class FrameGenGpu {
     // returns false with an empty error and Execute copies instead.
     virtual bool Capture(std::size_t view, const FrameGenImage& source, const FrameGenViewRequest& request,
                          FrameGenFlowQuality quality, std::string& error) = 0;
+    // Captures multiple color views released together (for example, both eyes
+    // of a double-wide stereo swapchain) in one submission when the backend
+    // supports it. Returns the number of items captured; when `captured` is
+    // provided it is sized to `items.size()` with per-item success.
+    virtual std::size_t CaptureBatch(const std::vector<FrameGenCaptureItem>& items, FrameGenFlowQuality quality,
+                                     std::string& error, std::vector<bool>* captured = nullptr) {
+        std::size_t count = 0;
+        if (captured) captured->assign(items.size(), false);
+        error.clear();
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            std::string item_error;
+            if (Capture(items[i].view, items[i].source, items[i].request, quality, item_error)) {
+                if (captured) (*captured)[i] = true;
+                ++count;
+            } else if (error.empty() && !item_error.empty()) {
+                error = std::move(item_error);
+            }
+        }
+        return count;
+    }
     // Like Capture, for the depth image the application submitted with
     // `view` (XrCompositionLayerDepthInfoKHR): converted to linear depth
     // for the view's next Execute, which then sets request.depth's mapping
@@ -333,6 +360,9 @@ class FrameGenGpu {
     // y per cell row by row; `cells` receives the field's size. Waits for the
     // GPU. Direct3D 12 only.
     virtual bool ReadFlow(std::size_t /*view*/, std::vector<float>& /*xy*/, FrameGenExtent& /*cells*/) { return false; }
+    // Tests: capture command-list submissions recorded so far (a batched
+    // double-wide capture counts once).
+    virtual std::uint64_t CaptureSubmitsForTest() const { return 0; }
     // Research: one of `view`'s working textures as the last Execute left
     // it ("newest" names what that Execute wrote), as floats, `channels` per
     // texel row by row (packed half pairs, such as the eye-shift map, as

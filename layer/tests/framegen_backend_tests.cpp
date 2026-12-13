@@ -5978,8 +5978,16 @@ int RunProfile(Harness& harness) {
     const std::int64_t output_format = gpu->OutputFormats(FrameGenOutputKind::kSrgb8).front();
     const std::uint32_t width = g_profile_width, height = g_profile_height;
     const std::uint32_t depth_width = width * 4 / 5, depth_height = height * 4 / 5; // 80% render scale
-    // A Pimax Crystal Super's views: each eye sees further outward.
-    const float outer = 2.0f, inner = 1.26f, vertical = 1.64f, half_ipd = 0.0336f;
+    // A Pimax Crystal Super's views by default, or PSVR2 when FG_PROFILE_FOV=psvr2.
+    const bool psvr2_fov = std::getenv("FG_PROFILE_FOV") && std::string(std::getenv("FG_PROFILE_FOV")) == "psvr2";
+    const float outer = psvr2_fov ? 1.2938f : 2.0f;
+    const float inner = psvr2_fov ? 0.9457f : 1.26f;
+    const float vertical = psvr2_fov ? 1.0035f : 1.64f;
+    const float vertical_up = psvr2_fov ? 0.6873f : vertical;
+    const float half_ipd = 0.0336f;
+    const bool no_depth = std::getenv("FG_PROFILE_NODEPTH") && std::string(std::getenv("FG_PROFILE_NODEPTH")) == "1";
+    const std::uint8_t profile_ring =
+        std::getenv("FG_PROFILE_RING") ? static_cast<std::uint8_t>(std::clamp(std::atoi(std::getenv("FG_PROFILE_RING")), 0, 5)) : 0;
     constexpr int kFrames = 6;
     constexpr float kScroll = 0.004f; // per frame, ~8 px at this size
     // FG_PROFILE_JIT=1: just-in-time synthesis (each real frame measured
@@ -6145,7 +6153,7 @@ int RunProfile(Harness& harness) {
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = true;
             view.request.temporal = true;
-            view.request.depth = true;
+            view.request.depth = !no_depth;
             // The head moving 2 cm per real frame (a fast turn; FG_PROFILE_EYE_MM
             // sets it): generated frames follow the eye.
             const char* eye_mm = std::getenv("FG_PROFILE_EYE_MM");
@@ -6175,10 +6183,12 @@ int RunProfile(Harness& harness) {
         for (std::size_t eye = 0; eye < 2; ++eye) {
             const bool captured = backend.Capture(eye, views[eye].source, views[eye].request, quality, error);
             Check(captured || error.empty(), "capture: " + error);
-            const XrRect2Di depth_rect{{0, 0}, {static_cast<int>(depth_width), static_cast<int>(depth_height)}};
-            const bool depth_captured =
-                backend.CaptureDepth(eye, {depths[eye], 0, 0, depth_rect, 0}, encoding, views[eye].request, error);
-            Check(depth_captured || error.empty(), "depth capture: " + error);
+            if (!no_depth) {
+                const XrRect2Di depth_rect{{0, 0}, {static_cast<int>(depth_width), static_cast<int>(depth_height)}};
+                const bool depth_captured =
+                    backend.CaptureDepth(eye, {depths[eye], 0, 0, depth_rect, 0}, encoding, views[eye].request, error);
+                Check(depth_captured || error.empty(), "depth capture: " + error);
+            }
         }
         if (engine) {
             std::vector<FrameGenMotionJob> jobs(2);
@@ -6272,6 +6282,9 @@ int RunProfile(Harness& harness) {
             FrameGenTuning executed = tuning;
             executed.analyze_only = jit;
             executed.cover = jit && interpolate;
+            if (profile_ring >= 2) {
+                executed.history_ring = profile_ring;
+            }
             executed.engine_mode = engine_mode;
             // The level as the presenter pins it from Assist with the hardware
             // chosen (FrameGenTuning::hardware_level).
@@ -12412,7 +12425,7 @@ EngineRunResult RunEngineFrames(Harness& harness, const EngineFrames& frames, co
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = k > 0;
             view.request.temporal = true;
-            view.request.depth = true;
+            view.request.depth = !no_depth;
             view.request.newest = EngineGeometry(EngineEye(frame, e));
             view.request.previous = EngineGeometry(EngineEye(std::max(frame - 1, 0), e));
             view.request.shift = options.shift;
@@ -14786,7 +14799,7 @@ WorldDeltaRun RunWorldDeltaFrames(Harness& harness, const WorldDeltaFrames& fram
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = k > 0;
             view.request.temporal = true;
-            view.request.depth = true;
+            view.request.depth = !no_depth;
             view.request.newest = view.request.previous = EngineGeometry(WorldDeltaEye(e));
             view.request.app_delta = k > 0;
             view.request.delta_orientation = {static_cast<float>(turn[0]), static_cast<float>(turn[1]),
@@ -15751,6 +15764,83 @@ int D3D12Test() {
                  : g_bench   ? RunBench(harness)
                              : RunScenarios(harness);
     if (result == 0 && !g_replay && !g_contention && !g_profile && !g_bench) {
+        {
+            std::string error;
+            auto gpu = CreateFrameGenGpu(harness.binding, error);
+            Check(gpu != nullptr, "WS1 backend: " + error);
+            gpu->SetCopyAfterRelease(true);
+            const std::uint32_t w = 256, h = 256;
+            const std::int64_t fmt = gpu->OutputFormats(FrameGenOutputKind::kSrgb8).front();
+            ComPtr<ID3D12Resource> double_wide;
+            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = w * 2;
+            desc.Height = h;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            desc.SampleDesc.Count = 1;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                            D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                            IID_PPV_ARGS(&double_wide))),
+                  "WS1 double-wide texture");
+            ComPtr<ID3D12Resource> out0, out1;
+            desc.Width = w;
+            Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                            D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                            IID_PPV_ARGS(&out0))) &&
+                      SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                IID_PPV_ARGS(&out1))),
+                  "WS1 output textures");
+            std::vector<ID3D12Resource*> dw_imgs{double_wide.Get()};
+            std::vector<ID3D12Resource*> o0_imgs{out0.Get()};
+            std::vector<ID3D12Resource*> o1_imgs{out1.Get()};
+            const auto dw_sc = reinterpret_cast<XrSwapchain>(0x9001);
+            const auto o0_sc = reinterpret_cast<XrSwapchain>(0x9002);
+            const auto o1_sc = reinterpret_cast<XrSwapchain>(0x9003);
+            auto enum_sc = [&](XrSwapchain sc, std::uint32_t cap, std::uint32_t* cnt, XrSwapchainImageBaseHeader* imgs) -> XrResult {
+                const auto& vec = sc == dw_sc ? dw_imgs : (sc == o0_sc ? o0_imgs : o1_imgs);
+                *cnt = static_cast<std::uint32_t>(vec.size());
+                if (imgs && cap >= *cnt) {
+                    auto* d3d = reinterpret_cast<XrSwapchainImageD3D12KHR*>(imgs);
+                    for (std::uint32_t i = 0; i < *cnt; ++i) d3d[i].texture = vec[i];
+                }
+                return XR_SUCCESS;
+            };
+            Check(gpu->Track(dw_sc, enum_sc, error) && gpu->Track(o0_sc, enum_sc, error) && gpu->Track(o1_sc, enum_sc, error),
+                  "WS1 Track: " + error);
+            FrameGenViewSubmission s0, s1;
+            s0.source = {dw_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
+            s1.source = {dw_sc, 0, 0, {{static_cast<int>(w), 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
+            s0.outputs = {{o0_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
+            s1.outputs = {{o1_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
+            s0.request.extent = s1.request.extent = {w, h};
+            s0.request.output = s1.request.output = fmt;
+            s0.request.synthesize = s1.request.synthesize = true;
+            s0.request.temporal = s1.request.temporal = true;
+            FrameGenTuning tuning;
+            tuning.mode = FrameGenSynthesisMode::kInterpolate;
+            tuning.analyze_only = true;
+            tuning.cover = true;
+            tuning.hardware_flow = false;
+            tuning.history_ring = 5;
+            FrameGenExecuteResult exec_res;
+            Check(gpu->Execute({s0, s1}, tuning, exec_res, error), "WS1 Execute 1: " + error);
+            const std::uint64_t before_submits = gpu->CaptureSubmitsForTest();
+            std::vector<bool> cap_ok;
+            const std::size_t cap_n = gpu->CaptureBatch({{0, s0.source, s0.request}, {1, s1.source, s1.request}},
+                                                        tuning.flow_quality, error, &cap_ok);
+            Check(cap_n == 2 && cap_ok.size() == 2 && cap_ok[0] && cap_ok[1], "WS1 CaptureBatch: " + error);
+            Check(gpu->CaptureSubmitsForTest() == before_submits + 1, "WS1 CaptureBatch uses 1 submit");
+            Check(gpu->Execute({s0, s1}, tuning, exec_res, error), "WS1 Execute 2: " + error);
+            Check(gpu->Synthesize(exec_res.frame, FrameGenSynthesisMode::kExtrapolate, 0.5f,
+                                  {s0.outputs[0], s1.outputs[0]}, error),
+                  "WS1 inline cover Synthesize: " + error);
+            Check(gpu->WaitIdle(), "WS1 WaitIdle");
+        }
         result = RunQuadViews(harness);
     }
     CloseHandle(event);

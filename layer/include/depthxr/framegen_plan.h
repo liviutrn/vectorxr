@@ -427,6 +427,7 @@ inline constexpr std::uint32_t kFrameGenFlagFlowPriorWorld = 1u << 25;
 // of by its share of the view (tens of pixels before the tint shows): the
 // sub-pixel motion that moves content between real and generated frames.
 inline constexpr std::uint32_t kFrameGenFlagFlowFine = 1u << 23;
+inline constexpr std::uint32_t kFrameGenFlagCoverSteadiness = 1u << 27;
 // Research (FrameGenTuning::flow_shortest), kSearch only: the shortest
 // displacement whose cost is within tuning.y plus tuning.z times the lowest
 // cost of the lowest, the cheaper of equal lengths.
