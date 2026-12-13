@@ -7421,11 +7421,8 @@ void TestBenefitGuardSceneSlowdownAfterConfirmedEngagement() {
               status.dynamic_reason + ")");
     presenter.Stop();
     Check(!runtime.ordering_violation && !g_release_violation, "confirmed scene slowdown: calls stayed ordered");
-    const std::vector<std::string> lines = log.Lines();
-    const bool retired = std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
-        return line.find("retiring initial rate check") != std::string::npos;
-    });
-    Check(retired, "confirmed scene slowdown: confirmation log emitted");
+    Check(!log.Lines("retiring initial rate check").empty(),
+          "confirmed scene slowdown: confirmation log emitted");
 }
 
 // A guard window left out (a pause, a loading frame) is not evidence for
