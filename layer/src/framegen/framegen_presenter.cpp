@@ -320,52 +320,6 @@ std::array<float, 2> EdgeFillDegrees() {
 // FrameGenPresenter::EngineMapRingLocked) the cells' labels too, 4 bytes per
 // flow cell at level 2 at most, and the world's motion kept beside them (a
 // committed texture of its own: 64 KiB).
-std::uint64_t FormatBytesPerPixel(std::int64_t format) {
-    switch (format) {
-    case 2:   // DXGI_FORMAT_R32G32B32A32_FLOAT / _UINT / _SINT
-    case 10:  // DXGI_FORMAT_R16G16B16A16_FLOAT / _UNORM / _UINT / _SNORM / _SINT
-    case 11:
-    case 12:
-    case 13:
-    case 14: return 8;
-    default: return 4;
-    }
-}
-
-std::uint64_t FrameGenPresenter::HistorySlotBytesLocked(const XrCompositionLayerProjectionView* views, std::size_t count,
-                                                        const std::vector<std::uint8_t>* has_depth, bool cover,
-                                                        std::uint8_t final_level, bool map) const {
-    std::uint64_t bytes = 0;
-    const std::uint8_t level = std::clamp<std::uint8_t>(final_level, 2, kFrameGenPyramidLevels);
-    const std::uint64_t flow_div = std::uint64_t{1} << (2 * level);
-    const bool assist = engine_requested_ >= FrameGenEngineMode::kAssist && engine_capturable_;
-    for (std::size_t i = 0; views && i < count; ++i) {
-        const FrameGenExtent extent = Extent(views[i]);
-        const std::uint64_t pixels = std::uint64_t{extent.width} * extent.height;
-        std::int64_t format = 0;
-        if (const auto record = swapchains_.find(views[i].subImage.swapchain); record != swapchains_.end()) {
-            format = record->second.format;
-        }
-        const std::uint64_t color_bpp = FormatBytesPerPixel(format);
-        const bool depth_active = has_depth && i < has_depth->size() && (*has_depth)[i] != 0;
-        const bool cover_active = cover && (depth_active || assist);
-        // History color + filtered flow (RGBA16F = 8 Bpp at final_level) + optional cover + optional lazy depth/trust.
-        bytes += pixels * color_bpp;
-        bytes += (pixels * 8) / flow_div;
-        if (cover_active) {
-            bytes += (pixels * 8) / flow_div;
-        }
-        if (depth_active) {
-            // Half-res R32F depth (1 Bpp) + half-res R16F trust (0.5 Bpp).
-            bytes += (pixels * 3) / 2;
-        }
-        if (map) {
-            bytes += pixels / 4 + 64 * 1024;
-        }
-    }
-    return bytes;
-}
-
 std::string Number(double value, int decimals) {
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
@@ -1257,8 +1211,6 @@ void FrameGenPresenter::Stop() {
     dynamic_rate_confirmed_ = false;
     dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
     dynamic_rate_ring_ = held_ring_;
-    dynamic_rate_ok_windows_ = 0;
-    dynamic_rate_confirmed_ = false;
     dynamic_reason_.clear();
     dynamic_engagements_ = dynamic_stand_downs_ = dynamic_probes_ = 0;
     standby_since_.reset();
@@ -3281,22 +3233,54 @@ bool FrameGenPresenter::EngineMapRingLocked() const {
            engine_capturable_ && gpu_ && gpu_->SupportsEngineMotion();
 }
 
-std::uint8_t FrameGenPresenter::CanvasRingLocked() {
-    // Each further slot keeps a real frame per view (HistorySlotBytes).
-    const FrameCopy& copy = newest_copy_.valid ? newest_copy_ : passthrough_copy_;
-    std::uint64_t slot_bytes = 0;
-    if (copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()) {
-        const auto& views = copy.layers[copy.projection_index].views;
-        std::vector<std::uint8_t> has_depth(views.size(), 0);
-        if (settings_.use_game_depth) {
-            for (std::size_t i = 0; i < views.size(); ++i) {
-                has_depth[i] = 1;
+std::uint64_t FrameGenPresenter::HistorySlotBytesLocked(const XrCompositionLayerProjectionView* views, std::size_t count,
+                                                        const std::vector<std::uint8_t>* has_depth, bool cover,
+                                                        std::uint8_t final_level, bool map) const {
+    std::uint64_t bytes = 0;
+    const bool depth_enabled = settings_.use_game_depth && gpu_ && gpu_->SupportsDepth();
+    const std::uint8_t level = std::clamp<std::uint8_t>(final_level, 2, kFrameGenPyramidLevels);
+    const bool assist = engine_requested_ >= FrameGenEngineMode::kAssist && engine_capturable_;
+    for (std::size_t i = 0; views && i < count; ++i) {
+        const FrameGenExtent extent = Extent(views[i]);
+        const auto levels = FrameGenPyramid(extent);
+        std::uint64_t color_bpp = 4;
+        if (gpu_) {
+            if (const auto record = swapchains_.find(views[i].subImage.swapchain); record != swapchains_.end()) {
+                const auto kind = gpu_->Classify(record->second.format);
+                if (kind && *kind == FrameGenOutputKind::kFloat16) {
+                    color_bpp = 8;
+                }
             }
         }
-        slot_bytes = HistorySlotBytesLocked(views.data(), views.size(), &has_depth,
-                                            EffectiveModeLocked() == FrameGenSynthesisMode::kInterpolate,
-                                            FrameGenFinalFlowLevel(TuningLocked()), EngineMapRingLocked());
+        bytes += std::uint64_t{extent.width} * extent.height * color_bpp;
+        const FrameGenExtent filtered = levels[level];
+        const bool view_depth = depth_enabled && has_depth && i < has_depth->size() && (*has_depth)[i] != 0;
+        const bool cover_active = cover && (view_depth || assist);
+        bytes += std::uint64_t{filtered.width} * filtered.height * 8 * (cover_active ? 2 : 1);
+        if (view_depth) {
+            // Lazy linear depth (R32_FLOAT, 4 B/px) + trust (R16_FLOAT, 2 B/px) at half resolution.
+            bytes += std::uint64_t{levels[1].width} * levels[1].height * 6;
+        }
+        bytes += map ? std::uint64_t{extent.width} * extent.height / 4 + 64 * 1024 : 0;
     }
+    return bytes;
+}
+
+std::uint8_t FrameGenPresenter::CanvasRingLocked() {
+    // Each further slot keeps a real frame per view (HistorySlotBytesLocked).
+    const FrameCopy& copy = newest_copy_.valid ? newest_copy_ : passthrough_copy_;
+    FrameGenTuning preview;
+    preview.quality = settings_.flow_quality;
+    preview.hardware_flow = settings_.motion_estimation == FrameGenMotionEstimation::kHardware;
+    const std::uint8_t final_level = FrameGenFinalFlowLevel(preview);
+    const bool cover = settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate;
+    const std::uint64_t slot_bytes =
+        copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()
+            ? HistorySlotBytesLocked(copy.layers[copy.projection_index].views.data(),
+                                     copy.layers[copy.projection_index].views.size(),
+                                     &copy.layers[copy.projection_index].has_depth, cover, final_level,
+                                     EngineMapRingLocked())
+            : 0;
     const std::uint8_t roomy = kFrameGenCanvasRingRoomy;
     const std::uint8_t lean = FrameGenHistoryRing(false);
     const std::uint64_t extra = slot_bytes * (roomy - lean);
@@ -3834,10 +3818,6 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
             dynamic_rate_check_fps_.reset();
     dynamic_rate_ok_windows_ = 0;
     dynamic_rate_confirmed_ = false;
-    dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
-    dynamic_rate_ring_ = held_ring_;
-    dynamic_rate_ok_windows_ = 0;
-    dynamic_rate_confirmed_ = false;
             if (rate > 0.0 && engaged < policy.game_rate_share * rate) {
                 DynamicStandDownLocked(now,
                                        "the game ran at " + Number(engaged, 1) + " fps engaged against " +
@@ -4089,8 +4069,6 @@ void FrameGenPresenter::DynamicEngageLocked(Clock::time_point now, double rate, 
     dynamic_rate_confirmed_ = false;
     dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
     dynamic_rate_ring_ = held_ring_;
-    dynamic_rate_ok_windows_ = 0;
-    dynamic_rate_confirmed_ = false;
     halving_push_logged_ = false;
     ++dynamic_engagements_;
     if (probe_failed) {
@@ -4173,8 +4151,6 @@ void FrameGenPresenter::DynamicReenableLocked(Clock::time_point now) {
     dynamic_rate_confirmed_ = false;
     dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
     dynamic_rate_ring_ = held_ring_;
-    dynamic_rate_ok_windows_ = 0;
-    dynamic_rate_confirmed_ = false;
     auto_.OnChange(now);
     guard_.valid = false;
     guard_failing_ = {};

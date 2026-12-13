@@ -6161,7 +6161,7 @@ int RunProfile(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical);
+                geometry->angle_up = std::atan(vertical_up);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {head, 0, 0};
             }
@@ -10457,7 +10457,7 @@ int RunContention(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical);
+                geometry->angle_up = std::atan(vertical_up);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {head, 0, 0};
             }
@@ -12425,7 +12425,7 @@ EngineRunResult RunEngineFrames(Harness& harness, const EngineFrames& frames, co
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = k > 0;
             view.request.temporal = true;
-            view.request.depth = !no_depth;
+            view.request.depth = true;
             view.request.newest = EngineGeometry(EngineEye(frame, e));
             view.request.previous = EngineGeometry(EngineEye(std::max(frame - 1, 0), e));
             view.request.shift = options.shift;
@@ -14799,7 +14799,7 @@ WorldDeltaRun RunWorldDeltaFrames(Harness& harness, const WorldDeltaFrames& fram
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = k > 0;
             view.request.temporal = true;
-            view.request.depth = !no_depth;
+            view.request.depth = true;
             view.request.newest = view.request.previous = EngineGeometry(WorldDeltaEye(e));
             view.request.app_delta = k > 0;
             view.request.delta_orientation = {static_cast<float>(turn[0]), static_cast<float>(turn[1]),
@@ -15074,7 +15074,7 @@ void ReplayMotionLoaderTest(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical);
+                geometry->angle_up = std::atan(vertical_up);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {eye == 0 ? -half_ipd : half_ipd, 0, 0};
             }
@@ -15795,14 +15795,17 @@ int D3D12Test() {
                                                                 D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                                                 IID_PPV_ARGS(&out1))),
                   "WS1 output textures");
-            std::vector<ID3D12Resource*> dw_imgs{double_wide.Get()};
-            std::vector<ID3D12Resource*> o0_imgs{out0.Get()};
-            std::vector<ID3D12Resource*> o1_imgs{out1.Get()};
-            const auto dw_sc = reinterpret_cast<XrSwapchain>(0x9001);
-            const auto o0_sc = reinterpret_cast<XrSwapchain>(0x9002);
-            const auto o1_sc = reinterpret_cast<XrSwapchain>(0x9003);
-            auto enum_sc = [&](XrSwapchain sc, std::uint32_t cap, std::uint32_t* cnt, XrSwapchainImageBaseHeader* imgs) -> XrResult {
-                const auto& vec = sc == dw_sc ? dw_imgs : (sc == o0_sc ? o0_imgs : o1_imgs);
+            static std::vector<ID3D12Resource*> s_dw_imgs, s_o0_imgs, s_o1_imgs;
+            static XrSwapchain s_dw_sc, s_o0_sc, s_o1_sc;
+            s_dw_imgs = {double_wide.Get()};
+            s_o0_imgs = {out0.Get()};
+            s_o1_imgs = {out1.Get()};
+            s_dw_sc = reinterpret_cast<XrSwapchain>(0x9001);
+            s_o0_sc = reinterpret_cast<XrSwapchain>(0x9002);
+            s_o1_sc = reinterpret_cast<XrSwapchain>(0x9003);
+            PFN_xrEnumerateSwapchainImages enum_sc = [](XrSwapchain sc, std::uint32_t cap, std::uint32_t* cnt,
+                                                        XrSwapchainImageBaseHeader* imgs) -> XrResult {
+                const auto& vec = sc == s_dw_sc ? s_dw_imgs : (sc == s_o0_sc ? s_o0_imgs : s_o1_imgs);
                 *cnt = static_cast<std::uint32_t>(vec.size());
                 if (imgs && cap >= *cnt) {
                     auto* d3d = reinterpret_cast<XrSwapchainImageD3D12KHR*>(imgs);
@@ -15810,15 +15813,16 @@ int D3D12Test() {
                 }
                 return XR_SUCCESS;
             };
-            Check(gpu->Track(dw_sc, enum_sc, error) && gpu->Track(o0_sc, enum_sc, error) && gpu->Track(o1_sc, enum_sc, error),
+            Check(gpu->Track(s_dw_sc, enum_sc, error) && gpu->Track(s_o0_sc, enum_sc, error) &&
+                      gpu->Track(s_o1_sc, enum_sc, error),
                   "WS1 Track: " + error);
             FrameGenViewSubmission s0, s1;
-            s0.source = {dw_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
-            s1.source = {dw_sc, 0, 0, {{static_cast<int>(w), 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
-            s0.outputs = {{o0_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
-            s1.outputs = {{o1_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
+            s0.source = {s_dw_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
+            s1.source = {s_dw_sc, 0, 0, {{static_cast<int>(w), 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt};
+            s0.outputs = {{s_o0_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
+            s1.outputs = {{s_o1_sc, 0, 0, {{0, 0}, {static_cast<int>(w), static_cast<int>(h)}}, fmt}};
             s0.request.extent = s1.request.extent = {w, h};
-            s0.request.output = s1.request.output = fmt;
+            s0.request.output = s1.request.output = FrameGenOutputKind::kSrgb8;
             s0.request.synthesize = s1.request.synthesize = true;
             s0.request.temporal = s1.request.temporal = true;
             FrameGenTuning tuning;
@@ -15832,7 +15836,7 @@ int D3D12Test() {
             const std::uint64_t before_submits = gpu->CaptureSubmitsForTest();
             std::vector<bool> cap_ok;
             const std::size_t cap_n = gpu->CaptureBatch({{0, s0.source, s0.request}, {1, s1.source, s1.request}},
-                                                        tuning.flow_quality, error, &cap_ok);
+                                                        tuning.quality, error, &cap_ok);
             Check(cap_n == 2 && cap_ok.size() == 2 && cap_ok[0] && cap_ok[1], "WS1 CaptureBatch: " + error);
             Check(gpu->CaptureSubmitsForTest() == before_submits + 1, "WS1 CaptureBatch uses 1 submit");
             Check(gpu->Execute({s0, s1}, tuning, exec_res, error), "WS1 Execute 2: " + error);
