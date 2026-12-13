@@ -10457,7 +10457,7 @@ int RunContention(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical_up);
+                geometry->angle_up = std::atan(vertical);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {head, 0, 0};
             }
@@ -15074,7 +15074,7 @@ void ReplayMotionLoaderTest(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical_up);
+                geometry->angle_up = std::atan(vertical);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {eye == 0 ? -half_ipd : half_ipd, 0, 0};
             }

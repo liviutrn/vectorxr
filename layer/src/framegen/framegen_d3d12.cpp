@@ -7098,17 +7098,18 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         recording.plan = BuildFrameGenViewPlan(effective, tuning);
         const FrameGenViewPlan& plan = recording.plan;
+        recording.evidence = effective.engine_motion && plan.synthesize;
+        recording.assist = std::any_of(plan.dispatches.begin(), plan.dispatches.end(),
+                                       [](const FrameGenDispatch& dispatch) { return dispatch.pass == FrameGenPass::kEngineTiles; });
         const bool needs_cover = std::any_of(plan.dispatches.begin(), plan.dispatches.end(), [](const FrameGenDispatch& d) {
             return d.outputs[0].kind == FrameGenTextureKind::kFilteredCover;
         });
-        const bool inline_cover = !effective.depth && !recording.assist && !tuning.composition;
+        const bool inline_cover =
+            !effective.depth && !recording.assist && !effective.engine_motion && !tuning.composition;
         if (needs_cover && !inline_cover && !EnsureCover(view, tuning, error)) {
             return false;
         }
         recording.inline_cover = needs_cover && inline_cover;
-        recording.evidence = effective.engine_motion && plan.synthesize;
-        recording.assist = std::any_of(plan.dispatches.begin(), plan.dispatches.end(),
-                                       [](const FrameGenDispatch& dispatch) { return dispatch.pass == FrameGenPass::kEngineTiles; });
         recording.lead = recording.assist && FrameGenEngineLeads(effective, tuning);
         synthesized = plan.synthesize;
         if (tuning.analyze_only) {

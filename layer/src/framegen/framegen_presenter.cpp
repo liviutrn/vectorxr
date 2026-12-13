@@ -1349,8 +1349,15 @@ void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
     const bool was_dynamic = DynamicLocked();
     const FrameGenMultiplier multiplier = settings_.multiplier;
     const FrameGenDiagnosticView diagnostic_view = settings_.diagnostic_view;
+    const FrameGenMotionEstimation motion_estimation = settings_.motion_estimation;
+    const FrameGenFlowQuality flow_quality = settings_.flow_quality;
     settings_ = settings;
     const bool dynamic = DynamicLocked();
+    if (started_ && (settings_.multiplier != multiplier || dynamic != was_dynamic || restart ||
+                     settings_.motion_estimation != motion_estimation || settings_.flow_quality != flow_quality)) {
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+    }
     // Diagnostic views change during play: the log says when.
     if (started_ && logger_ && settings_.diagnostic_view != diagnostic_view) {
         logger_->Info("Frame Generation diagnostic view changed: " + DiagnosticViewText(diagnostic_view) + " -> " +
@@ -1707,6 +1714,10 @@ void FrameGenPresenter::NoteRingShortLocked(const JitWrite& write, Clock::time_p
 
 void FrameGenPresenter::SetDynamicPolicy(const FrameGenDynamicPolicy& policy) {
     std::scoped_lock lock(mutex_);
+    if (policy.game_rate_share != dynamic_policy_.game_rate_share) {
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+    }
     dynamic_policy_ = policy;
     dynamic_hold_ = policy.hold;
     auto_.SetDynamicPolicy(policy);
@@ -3271,16 +3282,29 @@ std::uint8_t FrameGenPresenter::CanvasRingLocked() {
     const FrameCopy& copy = newest_copy_.valid ? newest_copy_ : passthrough_copy_;
     FrameGenTuning preview;
     preview.quality = settings_.flow_quality;
-    preview.hardware_flow = settings_.motion_estimation == FrameGenMotionEstimation::kHardware;
+    preview.hardware_flow =
+        settings_.motion_estimation == FrameGenMotionEstimation::kHardware && gpu_ && gpu_->SupportsHardwareFlow();
     const std::uint8_t final_level = FrameGenFinalFlowLevel(preview);
     const bool cover = settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate;
-    const std::uint64_t slot_bytes =
-        copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()
-            ? HistorySlotBytesLocked(copy.layers[copy.projection_index].views.data(),
-                                     copy.layers[copy.projection_index].views.size(),
-                                     &copy.layers[copy.projection_index].has_depth, cover, final_level,
-                                     EngineMapRingLocked())
-            : 0;
+    std::uint64_t slot_bytes = 0;
+    if (copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()) {
+        const auto& layer = copy.layers[copy.projection_index];
+        std::vector<std::uint8_t> has_depth(layer.views.size(), 0);
+        bool any_copy_depth = false;
+        for (std::size_t i = 0; i < layer.views.size() && i < layer.depth.size(); ++i) {
+            if (layer.depth[i].has_value()) {
+                has_depth[i] = 1;
+                any_copy_depth = true;
+            }
+        }
+        if (!any_copy_depth && depth_sent_ && depth_readable_ &&
+            depth_status_.reading != FrameGenDepthReading::kEmpty &&
+            depth_status_.reading != FrameGenDepthReading::kUnusable) {
+            has_depth.assign(layer.views.size(), 1);
+        }
+        slot_bytes = HistorySlotBytesLocked(layer.views.data(), layer.views.size(), &has_depth, cover, final_level,
+                                            EngineMapRingLocked());
+    }
     const std::uint8_t roomy = kFrameGenCanvasRingRoomy;
     const std::uint8_t lean = FrameGenHistoryRing(false);
     const std::uint64_t extra = slot_bytes * (roomy - lean);

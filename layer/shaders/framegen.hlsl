@@ -432,9 +432,11 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     const float prev = seen ? Luma(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb) : -1.0;
     g_luma_previous[id.xy] = prev;
 #if defined(FG_LUMA_ATLAS)
+    const float cur16 = f16tof32(f32tof16(cur));
+    const float prev16 = f16tof32(f32tof16(prev));
     const uint2 atlas_xy = id.xy + g.size.zw;
-    g_atlas_current[atlas_xy] = saturate(cur);
-    g_atlas_previous[atlas_xy] = saturate(prev < 0.0 ? cur : prev);
+    g_atlas_current[atlas_xy] = saturate(cur16);
+    g_atlas_previous[atlas_xy] = saturate(prev16 < 0.0 ? cur16 : prev16);
 #endif
 }
 #endif
