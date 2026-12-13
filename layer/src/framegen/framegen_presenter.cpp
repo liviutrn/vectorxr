@@ -3283,7 +3283,7 @@ std::uint8_t FrameGenPresenter::CanvasRingLocked() {
     FrameGenTuning preview;
     preview.quality = settings_.flow_quality;
     preview.hardware_flow =
-        settings_.motion_estimation == FrameGenMotionEstimation::kHardware && gpu_ && gpu_->SupportsHardwareFlow();
+        settings_.motion_estimation == FrameGenMotionEstimation::kHardware && interpolate_flow_hardware_;
     const std::uint8_t final_level = FrameGenFinalFlowLevel(preview);
     const bool cover = settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate;
     std::uint64_t slot_bytes = 0;
@@ -3297,9 +3297,7 @@ std::uint8_t FrameGenPresenter::CanvasRingLocked() {
                 any_copy_depth = true;
             }
         }
-        if (!any_copy_depth && depth_sent_ && depth_readable_ &&
-            depth_status_.reading != FrameGenDepthReading::kEmpty &&
-            depth_status_.reading != FrameGenDepthReading::kUnusable) {
+        if (!any_copy_depth && depth_sent_ && depth_readable_) {
             has_depth.assign(layer.views.size(), 1);
         }
         slot_bytes = HistorySlotBytesLocked(layer.views.data(), layer.views.size(), &has_depth, cover, final_level,
