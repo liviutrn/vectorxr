@@ -6004,6 +6004,12 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (!EnsureShaderFlow(view, tuning, error)) {
             return false;
         }
+        const bool eager_cover = tuning.analyze_only && tuning.cover &&
+                                 (submission.request.depth || tuning.engine_mode >= FrameGenEngineMode::kAssist ||
+                                  submission.request.engine_motion || tuning.composition != nullptr);
+        if (eager_cover && !EnsureCover(view, tuning, error)) {
+            return false;
+        }
         // Engine motion vectors (stage 2): the raw fields the game's vectors
         // are resampled into at half resolution, made here only (CaptureMotion
         // never allocates: the frame after setup goes uncaptured, as color),
@@ -7094,6 +7100,12 @@ class D3D12FrameGen final : public FrameGenGpu {
         recording.temporal = effective.temporal;
         recording.request = effective;
         if (!EnsureShaderFlow(view, tuning, error)) {
+            return false;
+        }
+        const bool eager_cover = tuning.analyze_only && tuning.cover &&
+                                 (submission.request.depth || tuning.engine_mode >= FrameGenEngineMode::kAssist ||
+                                  submission.request.engine_motion || tuning.composition != nullptr);
+        if (eager_cover && !EnsureCover(view, tuning, error)) {
             return false;
         }
         recording.plan = BuildFrameGenViewPlan(effective, tuning);

@@ -11114,11 +11114,15 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         Check(!gpu.Execute(views, tuning, result, error) && result.uncaptured,
               "allocation recovery setup did not prepare the uncaptured view: " + error);
     };
+    FrameGenComposition cover_composition{};
     for (const int stage : {0, 1, 2, 3}) {
         const auto& target = stage == 1 ? large_views : small_views;
         FrameGenTuning changed = initial;
         if (stage == 2) changed.quality = FrameGenFlowQuality::kQuality;
-        if (stage == 3) changed.cover = true;
+        if (stage == 3) {
+            changed.cover = true;
+            changed.composition = &cover_composition;
+        }
         auto reference = backend();
         setup(*reference, target, changed);
         const std::uint64_t complete_bytes = reference->WorkingMemoryBytes();
@@ -11149,6 +11153,16 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         }
         Check(failures > 0 && failures < 126, "allocation recovery did not exercise every failure ordinal");
         std::cout << "D3D12 allocation recovery stage " << stage << ": " << failures << " allocation faults checked\n";
+    }
+    {
+        auto gpu = backend();
+        setup(*gpu, small_views, initial);
+        const std::uint64_t without_cover = gpu->WorkingMemoryBytes();
+        FrameGenTuning depthless_cover = initial;
+        depthless_cover.cover = true;
+        setup(*gpu, small_views, depthless_cover);
+        Check(gpu->WorkingMemoryBytes() == without_cover,
+              "WS1 lazy cover: depthless non-composed cover should allocate 0 extra bytes");
     }
     g_swapchains.erase(source);
 }
