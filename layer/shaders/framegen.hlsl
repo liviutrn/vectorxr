@@ -202,6 +202,7 @@ cbuffer FrameGenFillBuffer : register(b1) {
 // from 2 pixels (sub-pixel motion shows), instead of by its share of the
 // view.
 #define FG_FLAG_FLOW_FINE 8388608u
+#define FG_FLAG_COVER_STEADINESS 134217728u
 // Research (kFrameGenFlagFlowShortest), FG_PASS_SEARCH: the shortest
 // displacement within a tolerance of the best match (see ShortestScan).
 #define FG_FLAG_FLOW_SHORTEST 268435456u
@@ -406,6 +407,10 @@ FG_BIND(3) Texture2D<float4> g_depth_previous : register(t3);
 FG_BIND(6) SamplerState g_linear : register(s0);
 FG_BIND(4) FG_FORMAT("r32f") RWTexture2D<float> g_luma_current : register(u0);
 FG_BIND(5) FG_FORMAT("r32f") RWTexture2D<float> g_luma_previous : register(u1);
+#if defined(FG_LUMA_ATLAS)
+RWTexture2D<float> g_atlas_current : register(u2);
+RWTexture2D<float> g_atlas_previous : register(u3);
+#endif
 
 // Half-resolution luma of the newest frame and of the previous frame mapped
 // into the newest view. Invalid previous texels (outside the previous view,
@@ -416,14 +421,23 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         return;
     }
     const float2 uv = (float2(id.xy) + 0.5) / float2(g.size.xy);
-    g_luma_current[id.xy] = Luma(g_current.SampleLevel(g_linear, uv, 0.0).rgb);
+    const float cur = Luma(g_current.SampleLevel(g_linear, uv, 0.0).rgb);
+    g_luma_current[id.xy] = cur;
     // The depth grid is this pass's grid (half resolution).
     const float depth = (g.options.y & FG_FLAG_DEPTH) != 0u ? g_depth.Load(int3(id.xy, 0)).r : 0.0;
     float2 previous_uv;
     const bool inside = MapToPrevious(uv, depth, previous_uv);
     const bool seen = inside && ((g.options.y & FG_FLAG_DEPTH_PREVIOUS) == 0u ||
                                  SeenBefore(g_depth_previous, uv, depth, previous_uv));
-    g_luma_previous[id.xy] = seen ? Luma(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb) : -1.0;
+    const float prev = seen ? Luma(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb) : -1.0;
+    g_luma_previous[id.xy] = prev;
+#if defined(FG_LUMA_ATLAS)
+    const float cur16 = f16tof32(f32tof16(cur));
+    const float prev16 = f16tof32(f32tof16(prev));
+    const uint2 atlas_xy = id.xy + g.size.zw;
+    g_atlas_current[atlas_xy] = saturate(cur16);
+    g_atlas_previous[atlas_xy] = saturate(prev16 < 0.0 ? cur16 : prev16);
+#endif
 }
 #endif
 
@@ -2433,6 +2447,20 @@ float4 Synthesize(float2 position, float fraction) {
     // Uncertain motion shrinks toward a still image instead of blending two
     // positions, which would ghost. w: how steady the motion is (FG_PASS_FILTER;
     // 1 unless extrapolating).
+#if !defined(__spirv__)
+    if ((g.options.y & FG_FLAG_COVER_STEADINESS) != 0u && any(chosen.xy != 0.0)) {
+        float2 before_uv;
+        float steadiness = 1.0;
+        if (MapToPrevious(uv - chosen.xy, 0.0, before_uv)) {
+            const float2 before = g_depth.SampleLevel(g_linear, before_uv, 0.0).xy * f16tof32(g.options.w & 0xffffu);
+            const float2 pixels = float2(g.size.xy);
+            const float change = length((chosen.xy - before) * pixels);
+            const float speed = max(length(chosen.xy * pixels), length(before * pixels));
+            steadiness = saturate(2.0 - change / (1.0 + 0.25 * speed));
+        }
+        chosen.w = steadiness;
+    }
+#endif
     float confidence = motion_confidence * cost_confidence * chosen.w;
     if (extrapolate && boundary) {
         // Extrapolation sees only the newest frame at display time, so at a
@@ -3244,6 +3272,7 @@ FG_BIND(0) Texture2D<int2> g_hardware_flow : register(t0);
 FG_BIND(1) Texture2D<float4> g_luma_current : register(t1);
 FG_BIND(2) Texture2D<float4> g_luma_previous : register(t2);
 FG_BIND(3) Texture2D<float4> g_depth : register(t3);
+FG_BIND(6) SamplerState g_linear : register(s0);
 FG_BIND(4) FG_FORMAT("rgba16f") RWTexture2D<float4> g_flow : register(u0);
 
 // options.x: the hardware matched the frames as rendered (FG_PASS_FLOW_PACK_RAW).
@@ -3269,7 +3298,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     g_luma_current.GetDimensions(width, height);
     const int2 extent = int2(width, height);
     const int scale = int(g.options.w);
-    float2 d = -float2(g_hardware_flow.Load(int3(id.xy, 0)).xy) / 32.0;
+    float2 d = -float2(g_hardware_flow.Load(int3(id.xy + g.size.zw, 0)).xy) / 32.0;
     if ((g.options.x & FG_UNPACK_RAW) != 0u) {
         const float2 centre = (float2(id.xy) * float(scale) + 0.5 * float(scale)) / float2(extent);
         float2 newest_uv;
@@ -3286,24 +3315,57 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     // FG_PASS_REFINE scores it (w).
     float zero_sum = 0.0;
     float zero_count = 0.0;
-    [loop]
-    for (int y = 0; y < scale; ++y) {
-        [loop]
-        for (int x = 0; x < scale; ++x) {
-            const int2 q = int2(id.xy) * scale + int2(x, y);
-            if (any(q >= extent)) {
-                continue;
+    const int2 base = int2(id.xy) * scale;
+    const int2 shifted_base = base - offset;
+    [branch]
+    if (scale == 4 && all(base >= 0) && all(base + 3 < extent) &&
+        all(shifted_base >= 0) && all(shifted_base + 3 < extent)) {
+        const float2 texel = 1.0 / float2(extent);
+        const bool same_offset = all(offset == 0);
+        [unroll]
+        for (int y = 0; y < 4; y += 2) {
+            [unroll]
+            for (int x = 0; x < 4; x += 2) {
+                const float2 c_uv = (float2(base + int2(x, y)) + 1.0) * texel;
+                const float4 cq = g_luma_current.GatherRed(g_linear, c_uv);
+                const float4 sq = g_luma_previous.GatherRed(g_linear, c_uv);
+                const float4 pq = same_offset ? sq : g_luma_previous.GatherRed(g_linear, (float2(shifted_base + int2(x, y)) + 1.0) * texel);
+                // GatherRed order: x=(0,1), y=(1,1), z=(1,0), w=(0,0)
+                sum += (pq.x < 0.0 ? FG_INVALID_PENALTY : abs(cq.x - pq.x)) +
+                       (pq.y < 0.0 ? FG_INVALID_PENALTY : abs(cq.y - pq.y)) +
+                       (pq.z < 0.0 ? FG_INVALID_PENALTY : abs(cq.z - pq.z)) +
+                       (pq.w < 0.0 ? FG_INVALID_PENALTY : abs(cq.w - pq.w));
+                still_sum += (sq.x < 0.0 ? FG_INVALID_PENALTY : abs(cq.x - sq.x)) +
+                             (sq.y < 0.0 ? FG_INVALID_PENALTY : abs(cq.y - sq.y)) +
+                             (sq.z < 0.0 ? FG_INVALID_PENALTY : abs(cq.z - sq.z)) +
+                             (sq.w < 0.0 ? FG_INVALID_PENALTY : abs(cq.w - sq.w));
+                if (sq.x >= 0.0) { zero_sum += abs(cq.x - sq.x); zero_count += 1.0; }
+                if (sq.y >= 0.0) { zero_sum += abs(cq.y - sq.y); zero_count += 1.0; }
+                if (sq.z >= 0.0) { zero_sum += abs(cq.z - sq.z); zero_count += 1.0; }
+                if (sq.w >= 0.0) { zero_sum += abs(cq.w - sq.w); zero_count += 1.0; }
             }
-            const float current = g_luma_current.Load(int3(q, 0)).r;
-            const int2 s = q - offset;
-            const float previous = any(s < 0) || any(s >= extent) ? -1.0 : g_luma_previous.Load(int3(s, 0)).r;
-            sum += previous < 0.0 ? FG_INVALID_PENALTY : abs(current - previous);
-            count += 1.0;
-            const float still = g_luma_previous.Load(int3(q, 0)).r;
-            still_sum += still < 0.0 ? FG_INVALID_PENALTY : abs(current - still);
-            if (still >= 0.0) {
-                zero_sum += abs(current - still);
-                zero_count += 1.0;
+        }
+        count = 16.0;
+    } else {
+        [loop]
+        for (int y = 0; y < scale; ++y) {
+            [loop]
+            for (int x = 0; x < scale; ++x) {
+                const int2 q = base + int2(x, y);
+                if (any(q >= extent)) {
+                    continue;
+                }
+                const float current = g_luma_current.Load(int3(q, 0)).r;
+                const int2 s = q - offset;
+                const float previous = any(s < 0) || any(s >= extent) ? -1.0 : g_luma_previous.Load(int3(s, 0)).r;
+                sum += previous < 0.0 ? FG_INVALID_PENALTY : abs(current - previous);
+                count += 1.0;
+                const float still = g_luma_previous.Load(int3(q, 0)).r;
+                still_sum += still < 0.0 ? FG_INVALID_PENALTY : abs(current - still);
+                if (still >= 0.0) {
+                    zero_sum += abs(current - still);
+                    zero_count += 1.0;
+                }
             }
         }
     }

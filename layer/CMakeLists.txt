@@ -306,6 +306,15 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         DEPENDS "${_framegen_hlsl}"
         COMMENT "Compiling Frame Generation FLOW_MERGE (DXBC)"
         VERBATIM)
+    # Fused luma + hardware atlas pack (Direct3D 12): a compute shader outside
+    # the FrameGenPass list, included by the backend as a header.
+    add_custom_command(
+        OUTPUT "${_framegen_out}/framegen_luma_atlas.h"
+        COMMAND "${DEPTHXR_FXC}" -nologo -T cs_5_0 -E CSMain -D FG_PASS_LUMA=1 -D FG_LUMA_ATLAS=1 -O3 -WX
+                -Vn kFrameGenLumaAtlasDxbc -Fh "${_framegen_out}/framegen_luma_atlas.h" "${_framegen_hlsl}"
+        DEPENDS "${_framegen_hlsl}"
+        COMMENT "Compiling Frame Generation LUMA_ATLAS (DXBC)"
+        VERBATIM)
     # The Direct3D 11 bridge's depth: a Direct3D 11 compute shader copying the
     # game's depth into a shared twin, and the Direct3D 12 draw writing the
     # twin into the runtime's depth image, included by the bridge as headers.
@@ -372,6 +381,7 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         src/engine_motion.cpp
         "${_framegen_out}/framegen_shaders.cpp"
         "${_framegen_out}/framegen_flow_merge.h"
+        "${_framegen_out}/framegen_luma_atlas.h"
         ${_bridge_depth_headers})
     target_include_directories(depthxr_framegen PUBLIC include)
     target_include_directories(depthxr_framegen PRIVATE "${_framegen_out}")

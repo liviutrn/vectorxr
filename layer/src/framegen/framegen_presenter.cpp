@@ -320,16 +320,6 @@ std::array<float, 2> EdgeFillDegrees() {
 // FrameGenPresenter::EngineMapRingLocked) the cells' labels too, 4 bytes per
 // flow cell at level 2 at most, and the world's motion kept beside them (a
 // committed texture of its own: 64 KiB).
-std::uint64_t HistorySlotBytes(const XrCompositionLayerProjectionView* views, std::size_t count, bool map) {
-    std::uint64_t bytes = 0;
-    for (std::size_t i = 0; views && i < count; ++i) {
-        const FrameGenExtent extent = Extent(views[i]);
-        bytes += std::uint64_t{extent.width} * extent.height * 6;
-        bytes += map ? std::uint64_t{extent.width} * extent.height / 4 + 64 * 1024 : 0;
-    }
-    return bytes;
-}
-
 std::string Number(double value, int decimals) {
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
@@ -741,6 +731,23 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // for the session; the vectors lead once their verdicts let them.
     engine_predicate_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_ENGINE_PREDICATE") != "0";
     engine_interpolate_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_ENGINE_INTERPOLATE") == "lead";
+    {
+        std::string mode = ReadResearchSwitch("VECTORXR_FRAMEGEN_DYNAMIC_RATE_CHECK").value_or("initial");
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        dynamic_rate_check_ = mode == "always" ? DynamicRateCheck::kAlways
+                              : mode == "off"  ? DynamicRateCheck::kOff
+                                               : DynamicRateCheck::kInitial;
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+        if (logger_) {
+            const char* name = dynamic_rate_check_ == DynamicRateCheck::kAlways ? "always"
+                               : dynamic_rate_check_ == DynamicRateCheck::kOff  ? "off"
+                                                                                : "initial";
+            logger_->Info(std::string("Frame Generation dynamic rate check: ") + name +
+                          " (VECTORXR_FRAMEGEN_DYNAMIC_RATE_CHECK).");
+        }
+    }
     // Stage 7, for the session: frames extrapolated from real frames whose
     // cells the vectors labelled move their content by each cell's label with
     // a depth test (VECTORXR_FRAMEGEN_ENGINE_MAP=separate|merged), just in
@@ -1200,6 +1207,10 @@ void FrameGenPresenter::Stop() {
     dynamic_probing_ = false;
     passthrough_fps_ = 0.0;
     dynamic_rate_check_fps_.reset();
+    dynamic_rate_ok_windows_ = 0;
+    dynamic_rate_confirmed_ = false;
+    dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
+    dynamic_rate_ring_ = held_ring_;
     dynamic_reason_.clear();
     dynamic_engagements_ = dynamic_stand_downs_ = dynamic_probes_ = 0;
     standby_since_.reset();
@@ -1338,8 +1349,15 @@ void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
     const bool was_dynamic = DynamicLocked();
     const FrameGenMultiplier multiplier = settings_.multiplier;
     const FrameGenDiagnosticView diagnostic_view = settings_.diagnostic_view;
+    const FrameGenMotionEstimation motion_estimation = settings_.motion_estimation;
+    const FrameGenFlowQuality flow_quality = settings_.flow_quality;
     settings_ = settings;
     const bool dynamic = DynamicLocked();
+    if (started_ && (settings_.multiplier != multiplier || dynamic != was_dynamic || restart ||
+                     settings_.motion_estimation != motion_estimation || settings_.flow_quality != flow_quality)) {
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+    }
     // Diagnostic views change during play: the log says when.
     if (started_ && logger_ && settings_.diagnostic_view != diagnostic_view) {
         logger_->Info("Frame Generation diagnostic view changed: " + DiagnosticViewText(diagnostic_view) + " -> " +
@@ -1696,6 +1714,10 @@ void FrameGenPresenter::NoteRingShortLocked(const JitWrite& write, Clock::time_p
 
 void FrameGenPresenter::SetDynamicPolicy(const FrameGenDynamicPolicy& policy) {
     std::scoped_lock lock(mutex_);
+    if (policy.game_rate_share != dynamic_policy_.game_rate_share) {
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+    }
     dynamic_policy_ = policy;
     dynamic_hold_ = policy.hold;
     auto_.SetDynamicPolicy(policy);
@@ -2495,7 +2517,38 @@ void FrameGenPresenter::CaptureOnRelease(XrSwapchain swapchain, std::uint32_t im
     std::uint64_t captured = 0;
     bool color_captured = false;
     std::string failure;
+    std::vector<std::size_t> color_job_indices;
+    std::vector<FrameGenCaptureItem> color_items;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        if (!jobs[i].depth) {
+            color_job_indices.push_back(i);
+            color_items.push_back({jobs[i].view, jobs[i].source, jobs[i].request});
+        }
+    }
+    if (color_items.size() > 1) {
+        std::string error;
+        if (!gpu_->Track(swapchain, xr_.images, error)) {
+            if (failure.empty()) {
+                failure = error;
+            }
+        } else {
+            std::vector<bool> batch_captured;
+            const std::size_t batch_count = gpu_->CaptureBatch(color_items, quality, error, &batch_captured);
+            if (batch_count > 0) {
+                captured += batch_count;
+                color_captured = true;
+                for (std::size_t k = 0; k < color_job_indices.size() && k < batch_captured.size(); ++k) {
+                    jobs[color_job_indices[k]].ok = batch_captured[k];
+                }
+            } else if (failure.empty() && !error.empty()) {
+                failure = error;
+            }
+        }
+    }
     for (Job& job : jobs) {
+        if (!job.depth && color_items.size() > 1) {
+            continue;
+        }
         std::string error;
         if (!gpu_->Track(swapchain, xr_.images, error) ||
             !(job.depth ? gpu_->CaptureDepth(job.view, job.source, job.encoding, job.request, error)
@@ -3191,14 +3244,65 @@ bool FrameGenPresenter::EngineMapRingLocked() const {
            engine_capturable_ && gpu_ && gpu_->SupportsEngineMotion();
 }
 
+std::uint64_t FrameGenPresenter::HistorySlotBytesLocked(const XrCompositionLayerProjectionView* views, std::size_t count,
+                                                        const std::vector<std::uint8_t>* has_depth, bool cover,
+                                                        std::uint8_t final_level, bool map) const {
+    std::uint64_t bytes = 0;
+    const bool depth_enabled = settings_.use_game_depth && gpu_ && gpu_->SupportsDepth();
+    const std::uint8_t level = std::clamp<std::uint8_t>(final_level, 2, kFrameGenPyramidLevels);
+    const bool assist = engine_requested_ >= FrameGenEngineMode::kAssist && engine_capturable_;
+    for (std::size_t i = 0; views && i < count; ++i) {
+        const FrameGenExtent extent = Extent(views[i]);
+        const auto levels = FrameGenPyramid(extent);
+        std::uint64_t color_bpp = 4;
+        if (gpu_) {
+            if (const auto record = swapchains_.find(views[i].subImage.swapchain); record != swapchains_.end()) {
+                const auto kind = gpu_->Classify(record->second.format);
+                if (kind && *kind == FrameGenOutputKind::kFloat16) {
+                    color_bpp = 8;
+                }
+            }
+        }
+        bytes += std::uint64_t{extent.width} * extent.height * color_bpp;
+        const FrameGenExtent filtered = levels[level];
+        const bool view_depth = depth_enabled && has_depth && i < has_depth->size() && (*has_depth)[i] != 0;
+        const bool cover_active = cover && (view_depth || assist);
+        bytes += std::uint64_t{filtered.width} * filtered.height * 8 * (cover_active ? 2 : 1);
+        if (view_depth) {
+            // Lazy linear depth (R32_FLOAT, 4 B/px) + trust (R16_FLOAT, 2 B/px) at half resolution.
+            bytes += std::uint64_t{levels[1].width} * levels[1].height * 6;
+        }
+        bytes += map ? std::uint64_t{extent.width} * extent.height / 4 + 64 * 1024 : 0;
+    }
+    return bytes;
+}
+
 std::uint8_t FrameGenPresenter::CanvasRingLocked() {
-    // Each further slot keeps a real frame per view (HistorySlotBytes).
+    // Each further slot keeps a real frame per view (HistorySlotBytesLocked).
     const FrameCopy& copy = newest_copy_.valid ? newest_copy_ : passthrough_copy_;
-    const std::uint64_t slot_bytes =
-        copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()
-            ? HistorySlotBytes(copy.layers[copy.projection_index].views.data(),
-                               copy.layers[copy.projection_index].views.size(), EngineMapRingLocked())
-            : 0;
+    FrameGenTuning preview;
+    preview.quality = settings_.flow_quality;
+    preview.hardware_flow =
+        settings_.motion_estimation == FrameGenMotionEstimation::kHardware && interpolate_flow_hardware_;
+    const std::uint8_t final_level = FrameGenFinalFlowLevel(preview);
+    const bool cover = settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate;
+    std::uint64_t slot_bytes = 0;
+    if (copy.valid && copy.has_projection && copy.projection_index < copy.layers.size()) {
+        const auto& layer = copy.layers[copy.projection_index];
+        std::vector<std::uint8_t> has_depth(layer.views.size(), 0);
+        bool any_copy_depth = false;
+        for (std::size_t i = 0; i < layer.views.size() && i < layer.depth.size(); ++i) {
+            if (layer.depth[i].has_value()) {
+                has_depth[i] = 1;
+                any_copy_depth = true;
+            }
+        }
+        if (!any_copy_depth && depth_sent_ && depth_readable_) {
+            has_depth.assign(layer.views.size(), 1);
+        }
+        slot_bytes = HistorySlotBytesLocked(layer.views.data(), layer.views.size(), &has_depth, cover, final_level,
+                                            EngineMapRingLocked());
+    }
     const std::uint8_t roomy = kFrameGenCanvasRingRoomy;
     const std::uint8_t lean = FrameGenHistoryRing(false);
     const std::uint64_t extra = slot_bytes * (roomy - lean);
@@ -3734,6 +3838,8 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
             }
             const double engaged = *dynamic_rate_check_fps_;
             dynamic_rate_check_fps_.reset();
+    dynamic_rate_ok_windows_ = 0;
+    dynamic_rate_confirmed_ = false;
             if (rate > 0.0 && engaged < policy.game_rate_share * rate) {
                 DynamicStandDownLocked(now,
                                        "the game ran at " + Number(engaged, 1) + " fps engaged against " +
@@ -3880,13 +3986,35 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
     // alone cannot tell a game that engaging slowed (DCS through the
     // Direct3D 11 bridge, 2026-10-22: 44 fps passing through, 17 engaged,
     // still 90 distinct, engaged until Frame Generation was turned off).
+    const bool hw_active = interpolate_flow_hardware_;
+    if (dynamic_rate_confirmed_ && (hw_active != dynamic_rate_hardware_flow_ || held_ring_ != dynamic_rate_ring_)) {
+        dynamic_rate_ok_windows_ = 0;
+        dynamic_rate_confirmed_ = false;
+    }
+    dynamic_rate_hardware_flow_ = hw_active;
+    dynamic_rate_ring_ = held_ring_;
+    const bool check_rate = dynamic_rate_check_ == DynamicRateCheck::kAlways ||
+                            (dynamic_rate_check_ == DynamicRateCheck::kInitial && !dynamic_rate_confirmed_);
+    const bool rate_slow = passthrough_fps_ > 0.0 && app_rate < policy.game_rate_share * passthrough_fps_;
+    if (dynamic_rate_check_ == DynamicRateCheck::kInitial && !dynamic_rate_confirmed_ && passthrough_fps_ > 0.0) {
+        if (rate_slow || !winning) {
+            dynamic_rate_ok_windows_ = 0;
+        } else if (++dynamic_rate_ok_windows_ >= 2) {
+            dynamic_rate_confirmed_ = true;
+            if (logger_) {
+                logger_->Info("Frame Generation (dynamic): engagement rate confirmed after 2 windows (app " +
+                              Number(app_rate, 1) + " fps vs " + Number(passthrough_fps_, 1) +
+                              " passthrough); retiring initial rate check.");
+            }
+        }
+    }
     const std::array<bool, 5> failing{
         passthrough_fps_ > 0.0 && !winning,
         !winning && generated < policy.generated_share * gap,
         !winning && refreshes > 0 &&
             static_cast<double>(unready) > policy.unready_share * static_cast<double>(refreshes),
         !winning && timed > 0 && static_cast<double>(late) > policy.late_analyses_share * static_cast<double>(timed),
-        passthrough_fps_ > 0.0 && app_rate < policy.game_rate_share * passthrough_fps_,
+        check_rate && rate_slow,
     };
     for (std::size_t i = 0; i < failing.size(); ++i) {
         guard_failing_[i] = failing[i] ? guard_failing_[i] + 1 : 0;
@@ -3959,6 +4087,10 @@ void FrameGenPresenter::DynamicEngageLocked(Clock::time_point now, double rate, 
     guard_.valid = false;
     guard_failing_ = {};
     dynamic_rate_check_fps_.reset();
+    dynamic_rate_ok_windows_ = 0;
+    dynamic_rate_confirmed_ = false;
+    dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
+    dynamic_rate_ring_ = held_ring_;
     halving_push_logged_ = false;
     ++dynamic_engagements_;
     if (probe_failed) {
@@ -3988,6 +4120,8 @@ void FrameGenPresenter::DynamicStandDownLocked(Clock::time_point now, const std:
     guard_failing_ = {};
     dynamic_reason_ = reason;
     dynamic_rate_check_fps_ = check_engaged_fps;
+    dynamic_rate_ok_windows_ = 0;
+    dynamic_rate_confirmed_ = false;
     if (check_engaged_fps) {
         // No hold yet: standing by, the game's own rate decides (e).
         dynamic_probing_ = false;
@@ -4035,6 +4169,10 @@ void FrameGenPresenter::DynamicReenableLocked(Clock::time_point now) {
     dynamic_below_since_.reset();
     dynamic_probing_ = false;
     dynamic_rate_check_fps_.reset();
+    dynamic_rate_ok_windows_ = 0;
+    dynamic_rate_confirmed_ = false;
+    dynamic_rate_hardware_flow_ = interpolate_flow_hardware_;
+    dynamic_rate_ring_ = held_ring_;
     auto_.OnChange(now);
     guard_.valid = false;
     guard_failing_ = {};
@@ -6510,7 +6648,13 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
         // frame's Execute sets them up too): CanvasRingLocked counts them as
         // in use.
         held_ring_ = FrameGenHistoryRing(tuning);
-        held_slot_bytes_ = HistorySlotBytes(projection.views, projection.viewCount, EngineMapRingLocked());
+        std::vector<std::uint8_t> has_depth(projection.viewCount, 0);
+        for (std::uint32_t i = 0; i < projection.viewCount && i < submissions.size(); ++i) {
+            has_depth[i] = submissions[i].request.depth ? 1 : 0;
+        }
+        held_slot_bytes_ = HistorySlotBytesLocked(projection.views, projection.viewCount, &has_depth,
+                                                  tuning.analyze_only && tuning.cover, FrameGenFinalFlowLevel(tuning),
+                                                  EngineMapRingLocked());
     } else if (!ok) {
         // A failed recording may have freed the views' history (Direct3D 12
         // rebuilds them): none counts as held, so the next run's ring is

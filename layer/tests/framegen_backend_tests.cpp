@@ -4407,19 +4407,22 @@ int RunQuadViews(Harness& harness) {
             return device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         };
         std::uint64_t slot = 0;
+        std::uint64_t cover_bytes = 0;
         for (std::size_t i = 0; i < 4; ++i) {
             const auto levels = FrameGenPyramid(views[i].extent);
             const FrameGenExtent filtered = levels[FrameGenFinalFlowLevel(tuning)];
+            const std::uint64_t filtered_bytes = allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
             slot += allocation(views[i].extent, static_cast<ID3D12Resource*>(g_swapchains[sources[i]][0])->GetDesc().Format,
                                false) +
-                    2 * allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+                    filtered_bytes;
+            cover_bytes += filtered_bytes;
             // No depth image: these views bring no depth, and the ring's depth is
             // made only when one does.
         }
         const std::uint64_t slots = FrameGenHistoryRing(true) - FrameGenHistoryRing(false);
         std::cout << harness.name << " history ring: quad views " << bytes[0] / 1024 << " KiB, not composed "
                   << bytes[1] / 1024 << " KiB (" << slots << " slots of " << slot / 1024 << " KiB)\n";
-        Check(bytes[0] == bytes[1] + slots * slot,
+        Check(bytes[0] == bytes[1] + slots * slot + FrameGenHistoryRing(true) * cover_bytes,
               harness.name + " quad views' working memory is not their views' otherwise and two ring slots more");
         backend->Reset();
     }
@@ -5978,8 +5981,16 @@ int RunProfile(Harness& harness) {
     const std::int64_t output_format = gpu->OutputFormats(FrameGenOutputKind::kSrgb8).front();
     const std::uint32_t width = g_profile_width, height = g_profile_height;
     const std::uint32_t depth_width = width * 4 / 5, depth_height = height * 4 / 5; // 80% render scale
-    // A Pimax Crystal Super's views: each eye sees further outward.
-    const float outer = 2.0f, inner = 1.26f, vertical = 1.64f, half_ipd = 0.0336f;
+    // A Pimax Crystal Super's views by default, or PSVR2 when FG_PROFILE_FOV=psvr2.
+    const bool psvr2_fov = std::getenv("FG_PROFILE_FOV") && std::string(std::getenv("FG_PROFILE_FOV")) == "psvr2";
+    const float outer = psvr2_fov ? 1.2938f : 2.0f;
+    const float inner = psvr2_fov ? 0.9457f : 1.26f;
+    const float vertical = psvr2_fov ? 1.0035f : 1.64f;
+    const float vertical_up = psvr2_fov ? 0.6873f : vertical;
+    const float half_ipd = 0.0336f;
+    const bool no_depth = std::getenv("FG_PROFILE_NODEPTH") && std::string(std::getenv("FG_PROFILE_NODEPTH")) == "1";
+    const std::uint8_t profile_ring =
+        std::getenv("FG_PROFILE_RING") ? static_cast<std::uint8_t>(std::clamp(std::atoi(std::getenv("FG_PROFILE_RING")), 0, 5)) : 0;
     constexpr int kFrames = 6;
     constexpr float kScroll = 0.004f; // per frame, ~8 px at this size
     // FG_PROFILE_JIT=1: just-in-time synthesis (each real frame measured
@@ -6145,7 +6156,7 @@ int RunProfile(Harness& harness) {
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = true;
             view.request.temporal = true;
-            view.request.depth = true;
+            view.request.depth = !no_depth;
             // The head moving 2 cm per real frame (a fast turn; FG_PROFILE_EYE_MM
             // sets it): generated frames follow the eye.
             const char* eye_mm = std::getenv("FG_PROFILE_EYE_MM");
@@ -6153,7 +6164,7 @@ int RunProfile(Harness& harness) {
             for (auto* geometry : {&view.request.newest, &view.request.previous}) {
                 geometry->angle_left = std::atan(eye == 0 ? -outer : -inner);
                 geometry->angle_right = std::atan(eye == 0 ? inner : outer);
-                geometry->angle_up = std::atan(vertical);
+                geometry->angle_up = std::atan(vertical_up);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {head, 0, 0};
             }
@@ -6175,10 +6186,12 @@ int RunProfile(Harness& harness) {
         for (std::size_t eye = 0; eye < 2; ++eye) {
             const bool captured = backend.Capture(eye, views[eye].source, views[eye].request, quality, error);
             Check(captured || error.empty(), "capture: " + error);
-            const XrRect2Di depth_rect{{0, 0}, {static_cast<int>(depth_width), static_cast<int>(depth_height)}};
-            const bool depth_captured =
-                backend.CaptureDepth(eye, {depths[eye], 0, 0, depth_rect, 0}, encoding, views[eye].request, error);
-            Check(depth_captured || error.empty(), "depth capture: " + error);
+            if (!no_depth) {
+                const XrRect2Di depth_rect{{0, 0}, {static_cast<int>(depth_width), static_cast<int>(depth_height)}};
+                const bool depth_captured =
+                    backend.CaptureDepth(eye, {depths[eye], 0, 0, depth_rect, 0}, encoding, views[eye].request, error);
+                Check(depth_captured || error.empty(), "depth capture: " + error);
+            }
         }
         if (engine) {
             std::vector<FrameGenMotionJob> jobs(2);
@@ -6272,6 +6285,9 @@ int RunProfile(Harness& harness) {
             FrameGenTuning executed = tuning;
             executed.analyze_only = jit;
             executed.cover = jit && interpolate;
+            if (profile_ring >= 2) {
+                executed.history_ring = profile_ring;
+            }
             executed.engine_mode = engine_mode;
             // The level as the presenter pins it from Assist with the hardware
             // chosen (FrameGenTuning::hardware_level).
@@ -11105,7 +11121,10 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         const auto& target = stage == 1 ? large_views : small_views;
         FrameGenTuning changed = initial;
         if (stage == 2) changed.quality = FrameGenFlowQuality::kQuality;
-        if (stage == 3) changed.cover = true;
+        if (stage == 3) {
+            changed.cover = true;
+            changed.engine_mode = FrameGenEngineMode::kAssist;
+        }
         auto reference = backend();
         setup(*reference, target, changed);
         const std::uint64_t complete_bytes = reference->WorkingMemoryBytes();
@@ -11136,6 +11155,16 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         }
         Check(failures > 0 && failures < 126, "allocation recovery did not exercise every failure ordinal");
         std::cout << "D3D12 allocation recovery stage " << stage << ": " << failures << " allocation faults checked\n";
+    }
+    {
+        auto gpu = backend();
+        setup(*gpu, small_views, initial);
+        const std::uint64_t without_cover = gpu->WorkingMemoryBytes();
+        FrameGenTuning depthless_cover = initial;
+        depthless_cover.cover = true;
+        setup(*gpu, small_views, depthless_cover);
+        Check(gpu->WorkingMemoryBytes() == without_cover,
+              "WS1 lazy cover: depthless non-composed cover should allocate 0 extra bytes");
     }
     g_swapchains.erase(source);
 }
