@@ -4407,19 +4407,22 @@ int RunQuadViews(Harness& harness) {
             return device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         };
         std::uint64_t slot = 0;
+        std::uint64_t cover_bytes = 0;
         for (std::size_t i = 0; i < 4; ++i) {
             const auto levels = FrameGenPyramid(views[i].extent);
             const FrameGenExtent filtered = levels[FrameGenFinalFlowLevel(tuning)];
+            const std::uint64_t filtered_bytes = allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
             slot += allocation(views[i].extent, static_cast<ID3D12Resource*>(g_swapchains[sources[i]][0])->GetDesc().Format,
                                false) +
-                    allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+                    filtered_bytes;
+            cover_bytes += filtered_bytes;
             // No depth image: these views bring no depth, and the ring's depth is
             // made only when one does.
         }
         const std::uint64_t slots = FrameGenHistoryRing(true) - FrameGenHistoryRing(false);
         std::cout << harness.name << " history ring: quad views " << bytes[0] / 1024 << " KiB, not composed "
                   << bytes[1] / 1024 << " KiB (" << slots << " slots of " << slot / 1024 << " KiB)\n";
-        Check(bytes[0] == bytes[1] + slots * slot,
+        Check(bytes[0] == bytes[1] + slots * slot + FrameGenHistoryRing(true) * cover_bytes,
               harness.name + " quad views' working memory is not their views' otherwise and two ring slots more");
         backend->Reset();
     }
