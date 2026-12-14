@@ -6006,7 +6006,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         const bool eager_cover = tuning.analyze_only && tuning.cover &&
                                  (submission.request.depth || tuning.engine_mode >= FrameGenEngineMode::kAssist ||
-                                  submission.request.engine_motion || tuning.composition != nullptr);
+                                  submission.request.engine_motion);
         if (eager_cover && !EnsureCover(view, tuning, error)) {
             return false;
         }
@@ -7104,7 +7104,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         const bool eager_cover = tuning.analyze_only && tuning.cover &&
                                  (submission.request.depth || tuning.engine_mode >= FrameGenEngineMode::kAssist ||
-                                  submission.request.engine_motion || tuning.composition != nullptr);
+                                  submission.request.engine_motion);
         if (eager_cover && !EnsureCover(view, tuning, error)) {
             return false;
         }

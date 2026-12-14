@@ -4412,7 +4412,7 @@ int RunQuadViews(Harness& harness) {
             const FrameGenExtent filtered = levels[FrameGenFinalFlowLevel(tuning)];
             slot += allocation(views[i].extent, static_cast<ID3D12Resource*>(g_swapchains[sources[i]][0])->GetDesc().Format,
                                false) +
-                    2 * allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+                    allocation(filtered, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
             // No depth image: these views bring no depth, and the ring's depth is
             // made only when one does.
         }
@@ -11114,14 +11114,13 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         Check(!gpu.Execute(views, tuning, result, error) && result.uncaptured,
               "allocation recovery setup did not prepare the uncaptured view: " + error);
     };
-    FrameGenComposition cover_composition{};
     for (const int stage : {0, 1, 2, 3}) {
         const auto& target = stage == 1 ? large_views : small_views;
         FrameGenTuning changed = initial;
         if (stage == 2) changed.quality = FrameGenFlowQuality::kQuality;
         if (stage == 3) {
             changed.cover = true;
-            changed.composition = &cover_composition;
+            changed.engine_mode = FrameGenEngineMode::kAssist;
         }
         auto reference = backend();
         setup(*reference, target, changed);
